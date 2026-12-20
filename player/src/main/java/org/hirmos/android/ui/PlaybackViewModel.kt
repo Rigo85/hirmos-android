@@ -1,0 +1,141 @@
+package org.hirmos.android.ui
+
+import android.app.Application
+import android.content.ComponentName
+import android.os.Bundle
+import androidx.lifecycle.AndroidViewModel
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import androidx.media3.session.SessionCommand
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.hirmos.android.HirmosApplication
+import org.hirmos.android.playback.PlaybackService
+
+data class PlaybackUiState(
+    val connected: Boolean = false, val loaded: Boolean = false, val index: Int = 0,
+    val playing: Boolean = false, val wantsPlayback: Boolean = false,
+    val positionMs: Long = 0, val durationMs: Long = 18_000,
+    val repeatMode: Int = Player.REPEAT_MODE_OFF, val canNext: Boolean = false, val canSeek: Boolean = false,
+    val status: String = "Preparando reproductor…", val error: String? = null,
+)
+
+@UnstableApi
+class PlaybackViewModel(application: Application) : AndroidViewModel(application) {
+    private val mutableState = MutableStateFlow(PlaybackUiState())
+    val state = mutableState.asStateFlow()
+    val storageWarning = (application as HirmosApplication).checkpoints.warning
+    val online = (application as HirmosApplication).onlinePlayback.state
+    private var controller: MediaController? = null
+    private var connection: ListenableFuture<MediaController>? = null
+    private var cleared = false
+    private val listener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) { refresh() }
+    }
+
+    init { connect() }
+
+    fun connect() {
+        if (cleared || controller != null || connection?.isDone == false) return
+        connection?.let(MediaController::releaseFuture)
+        mutableState.value = PlaybackUiState()
+        val context = getApplication<Application>()
+        val future = MediaController.Builder(context,
+            SessionToken(context, ComponentName(context, PlaybackService::class.java)))
+            .setListener(object : MediaController.Listener {
+                override fun onDisconnected(controller: MediaController) {
+                    if (!cleared && this@PlaybackViewModel.controller === controller) {
+                        this@PlaybackViewModel.controller = null
+                        mutableState.value = mutableState.value.copy(connected = false, loaded = false,
+                            playing = false, wantsPlayback = false, status = "Reproductor desconectado")
+                    }
+                }
+            }).buildAsync()
+        connection = future
+        future.addListener({
+            if (!cleared && connection === future) {
+                try { controller = future.get().also { it.addListener(listener) }; refresh() }
+                catch (_: Exception) { mutableState.value = PlaybackUiState(status = "No pudimos abrir el reproductor.") }
+            }
+        }, context.mainExecutor)
+    }
+
+    fun refresh() {
+        val player = controller ?: return
+        val loaded = player.mediaItemCount > 0
+        mutableState.value = PlaybackUiState(
+            connected = true, loaded = loaded, index = player.currentMediaItemIndex.coerceAtLeast(0),
+            playing = player.isPlaying, wantsPlayback = player.playWhenReady && player.playbackState != Player.STATE_ENDED,
+            positionMs = player.currentPosition.coerceAtLeast(0),
+            durationMs = player.duration.takeIf { it > 0 } ?: 18_000,
+            repeatMode = player.repeatMode, canNext = player.hasNextMediaItem(),
+            canSeek = player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM),
+            status = when {
+                !loaded -> "Recuperando tu último punto…"
+                player.playerError != null -> "No se pudo reproducir esta pista"
+                player.playbackState == Player.STATE_BUFFERING -> "Preparando audio…"
+                player.isPlaying -> "En reproducción"
+                player.playbackState == Player.STATE_ENDED -> "Cola terminada"
+                player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE -> "Audio en espera del sistema"
+                else -> "En pausa"
+            },
+            error = player.playerError?.let { "Fallo de audio: ${it.errorCodeName}. Puedes reintentar con Reproducir." },
+        )
+    }
+
+    fun toggle() {
+        val player = controller ?: return
+        if (!state.value.loaded) return
+        if (state.value.wantsPlayback) player.pause() else start(player)
+    }
+    fun select(index: Int) {
+        val player = controller ?: return
+        if (index !in 0 until player.mediaItemCount) return
+        if (index == player.currentMediaItemIndex) toggle()
+        else { player.seekTo(index, 0); start(player) }
+    }
+    fun playAlbum() {
+        val player = controller ?: return
+        if (!state.value.loaded) return
+        player.seekTo(0, 0)
+        start(player)
+    }
+    private fun start(player: MediaController) {
+        if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        player.play()
+    }
+    fun previous() { controller?.seekToPrevious() }
+    fun next() { controller?.seekToNextMediaItem() }
+    fun seek(position: Long) { controller?.seekTo(position.coerceIn(0, state.value.durationMs)) }
+    fun cycleRepeat() {
+        controller?.repeatMode = when (state.value.repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+    }
+    private fun command(name: String, args: Bundle = Bundle.EMPTY) {
+        controller?.sendCustomCommand(SessionCommand(name, Bundle.EMPTY), args)
+    }
+    fun connectOnline() = command(PlaybackService.CONNECT_ONLINE)
+    fun localSamples() = command(PlaybackService.LOCAL_SAMPLES)
+    fun onlineAlbum(id: String, index: Int = 0) = command(PlaybackService.SELECT_ALBUM,
+        Bundle().apply { putString("albumId", id); putInt("index", index) })
+    fun onlineControl(action: String, position: Long? = null) = command(PlaybackService.ONLINE_CONTROL,
+        Bundle().apply { putString("action", action); position?.let { putLong("position", it) } })
+    fun claimOnline() = command(PlaybackService.ONLINE_CLAIM)
+    fun repeatOnline() = command(PlaybackService.ONLINE_REPEAT, Bundle().apply {
+        putString("mode", when (online.value.snapshot?.repeat) { "off" -> "all"; "all" -> "one"; else -> "off" })
+    })
+    fun confirmOnlineReplacement() = command(PlaybackService.CONFIRM_REPLACE)
+    override fun onCleared() {
+        cleared = true
+        controller?.removeListener(listener)
+        connection?.let(MediaController::releaseFuture)
+        controller = null
+    }
+}

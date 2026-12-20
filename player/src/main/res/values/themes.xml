@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.Hirmos" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">#090b10</item>
+        <item name="android:colorAccent">#dfa34c</item>
+    </style>
+</resources>

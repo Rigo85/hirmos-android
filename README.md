@@ -1,0 +1,140 @@
+# Hirmos para Android
+
+Cliente **nativo Android** de Hirmos, en desarrollo:
+Kotlin, Jetpack Compose y AndroidX Media3. No usa WebView ni empaqueta la PWA.
+
+El servicio posee el reproductor; la pantalla usa un `MediaController`. Incluye
+dos fragmentos PCM originales generados durante el build, controles del sistema,
+seek, repetición, gestión de foco/auriculares y un checkpoint local en Room.
+Cerrar una pantalla no detiene audio en curso. Recuperar un proceso vuelve al
+último punto guardado **en pausa**: no persiste una orden de reproducción automática.
+
+Desde **Más opciones → Conectar a Hirmos** permite iniciar/renovar/cerrar acceso
+y reproducir álbumes y sus canciones con la API existente. El modo online usa
+el protocolo6: cola y permiso de reproducción del servidor, comandos con UUID
+estable ante reintentos y controles Android coordinados. Cambiar de pantalla
+no dirige ni detiene la reproducción. Tras reiniciar el proceso, el audio online
+requiere una acción explícita para recuperar el control.
+Las dos muestras locales siguen disponibles en el laboratorio. No hay descargas
+nativas todavía; no es un reemplazo funcional de la PWA.
+El proyecto, recursos y pruebas Android viven aquí, con un único módulo `player`.
+El código web y el servidor conservan su propio flujo de compilación.
+
+El acceso usa OkHttp, HTTPS y el mismo contrato de cookies que el servidor.
+No sigue redirecciones autenticadas ni reintenta login automáticamente. Las
+lecturas recuperables tienen un reintento y presupuesto total; una caída de red
+conserva el acceso guardado, un401 pide renovación para la misma cuenta.
+La contraseña no se persiste. El token se guarda en un archivo atómico cifrado
+con Android Keystore, fuera de backups; no requiere biometría por petición.
+Cerrar acceso detiene el audio online de este dispositivo. Conserva el checkpoint
+de las muestras; la cola online permanece en el servidor.
+
+La interfaz incluye ficha de álbum, lista de pistas, barra inferior compacta,
+reproductor ampliado y panel de cola. Tocar el título de la barra abre los controles
+de progreso, anterior/siguiente y repetición. Atrás cierra primero la vista ampliada
+o el panel. El aspecto sigue la paleta y el logo de Hirmos, con componentes nativos.
+
+Online usa una fachada Media3 sobre un reproductor de una pista: el final natural
+solicita Siguiente al servidor, con un bloqueo parcial de CPU limitado a12s durante
+la transición. Una desconexión del socket conserva el buffer mientras siga vigente
+el permiso de reproducción; transferencia o vencimiento detienen el audio. Los
+snapshots antiguos no recuperan autoridad y los comandos no quedan en una cola de
+emisiones para ejecutarse mucho después. Solo una acción explícita reclama audio.
+La interfaz permite reproducir, pausar, buscar posición, anterior/siguiente y
+repetir; confirma reemplazos cuando la cola tiene ediciones manuales. Todavía no
+incluye la gestión completa de colas, artistas, favoritos ni descargas nativas.
+
+## Compilar
+
+Requiere JDK compatible con AGP9.5, SDK37.2 y Build-Tools36/37. El Gradle Wrapper
+fija9.6.0; ComposeBOM2026.11.01, Kotlin2.4.21, Media3 1.11.1 y Room2.8.5.
+Configurar `ANDROID_HOME`/`JAVA_HOME` o el SDK desde Android Studio.
+
+```bash
+cd apk
+./gradlew :player:assembleDebug :player:assembleDebugAndroidTest :player:testDebugUnitTest :player:lintDebug
+```
+
+La salida normal es `player/build/outputs/apk/debug/player-debug.apk`.
+`HIRMOS_ANDROID_BUILD_ROOT` permite sacar los builds del árbol de trabajo;
+`GRADLE_USER_HOME` mueve las dependencias y `--project-cache-dir` la caché local.
+Nunca versionar `local.properties`, claves, APKs ni cachés.
+
+Identidad provisional de laboratorio: `org.example.hirmos.lab`, nombre visible
+**Hirmos · Lab**. minSdk29 es un mínimo técnico provisional, no una certificación
+de todos los modelos. La identidad y firma de distribución se fijarán por separado.
+La variante release se compila con R8, sin firma de distribución configurada.
+El lockfile y los checksums de dependencias están versionados; las verificaciones
+normales no deben regenerarlos para resolver automáticamente una discrepancia.
+
+Las compilaciones normales requieren HTTPS. Para un laboratorio sintético del
+emulador se puede añadir `-PhirmosLabHttp=true`: el cliente permite HTTP solamente
+en `10.0.2.2` o `127.0.0.1`. No incluye URL ni credenciales de un servidor real.
+La configuración Android limita la excepción de transporte a esos dos destinos;
+no se acepta ningún certificado TLS inválido.
+
+## Probar
+
+En un emulador dedicado Google APIs/AOSP con `su` disponible para enviar el evento
+protegido de audio de la prueba, con la APK y su APK de pruebas instaladas:
+
+```bash
+./gradlew :player:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=org.hirmos.android.PlaybackServiceTest
+```
+
+Las pruebas ejercitan fin natural sin Activity ni controlador UI, pantalla apagada,
+recreación de pantalla, repetición, pérdida de foco, pausa por evento simulado de auriculares y
+restricción de cambios del catálogo desde controladores. La aplicación no usa
+root; esta simulación es exclusiva del emulador y no certifica hardware Bluetooth.
+
+`OnlineAccessTest` comprueba contrato HTTP, reintentos seguros, cancelación,
+redirecciones, renovación, escritura protegida y cierre frente a una respuesta
+tardía. El fixture público de `player/src/androidTest/assets/online-contract.json`
+también se valida contra los esquemas del servidor después de compilar contracts:
+
+```bash
+node apk/tools/verify-online-contract.mjs # desde la raíz del repositorio app
+```
+
+`OnlinePlaybackTest` cubre autoridad/lease, snapshots parciales y antiguos,
+transferencias, fin→confirmación, pausa mientras llega un ACK, reanudación remota
+y cargas tardías. `OnlineServiceIntegrationTest` usa la API real del laboratorio
+con audio sintético para verificar transferencia, idempotencia, seek/repetición y
+Siguiente con pantalla apagada y sin Activity/controlador UI. Necesita los mismos
+argumentos explícitos de laboratorio que la prueba HTTP. Se omite si no se indican;
+una prueba omitida no acredita integración. El emulador no certifica comportamiento
+OEM, ahorro de batería prolongado ni hardware físico.
+
+`OnlineApiIntegrationTest` necesita argumentos explícitos de servidor local y
+cuenta sintética; se omite sin ellos. No debe contarse como aprobado por omisión.
+Los ensayos de red locales necesitan la compilación de laboratorio indicada arriba.
+La prueba de proceso debe ejecutarse en dos fases, indicando explícitamente el
+emulador en `ANDROID_SERIAL`:
+
+```bash
+adb -s "$ANDROID_SERIAL" shell am instrument -w -e class org.hirmos.android.ProcessRecoveryTest#seed -e recoveryPhase seed org.example.hirmos.lab.test/androidx.test.runner.AndroidJUnitRunner
+adb -s "$ANDROID_SERIAL" shell am force-stop org.example.hirmos.lab
+adb -s "$ANDROID_SERIAL" shell am instrument -w -e class org.hirmos.android.ProcessRecoveryTest#restore -e recoveryPhase restore org.example.hirmos.lab.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Esas fases se omiten si no reciben su argumento; no deben contarse como pruebas
+aprobadas por ejecutar únicamente la suite predeterminada.
+Los checkpoints se escriben cada5s durante reproducción y ante cambios/pausa/seek;
+un kill puede perder lo aún no confirmado. Room se usa fuera del hilo principal,
+con escritura serial y pendiente acotado. No se usa migración destructiva.
+Logs locales: `HirmosPlayback` y `HirmosCheckpoint`, sin cuentas ni credenciales.
+
+Para revisión manual: reproducir, avanzar/retroceder, mover la barra, alternar
+repetición y elegir **Más opciones → Cerrar vista de prueba**; continuar con los controles de Android.
+El emulador no certifica ahorro de batería, Bluetooth ni políticas de fabricantes:
+esa aceptación requiere teléfonos físicos y sesiones prolongadas.
+No instalar la instrumentación debug sobre una APK release minificada: requiere
+un target de pruebas compatible con el mapeo de R8 o una prueba externa por UI y
+controles del sistema. No añadir reglas amplias de conservación para ocultar esa
+incompatibilidad del arnés de pruebas.
+
+Las claves de firma, configuraciones reales y documentación operativa privada
+quedan fuera del repositorio publicable. Los builds y archivos locales del SDK
+no se versionan. No se solicita micrófono ni acceso general a archivos.
+
+Licencia: AGPL-3.0-only, como el resto del repositorio.

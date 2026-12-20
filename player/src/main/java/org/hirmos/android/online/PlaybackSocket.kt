@@ -1,0 +1,143 @@
+package org.hirmos.android.online
+
+import android.util.Log
+import io.socket.client.AckWithTimeout
+import io.socket.client.IO
+import io.socket.client.Socket
+import io.socket.thread.EventThread
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import okhttp3.Cookie
+import okhttp3.OkHttpClient
+import org.hirmos.android.network.AccessRecord
+import org.hirmos.android.network.ServerAddress
+import org.json.JSONObject
+import java.net.URI
+import java.util.concurrent.TimeUnit
+
+enum class SocketStatus { CONNECTING, CONNECTED, DISCONNECTED, CLOSED }
+interface PlaybackTransport {
+    val status: kotlinx.coroutines.flow.StateFlow<SocketStatus>
+    fun sync()
+    suspend fun deliver(command: PlaybackCommand): JSONObject?
+    fun close()
+}
+
+/** One transport per account generation; never buffers commands across a disconnected socket. */
+class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boolean, private val clock: LeaseClock,
+    private val scope: CoroutineScope, private val snapshot: (JSONObject) -> Unit,
+    private val terminal: (String) -> Unit,
+    private val ackTimeoutMs: Long = 4000,
+) : PlaybackTransport {
+    private val mutable = MutableStateFlow(SocketStatus.CONNECTING)
+    override val status = mutable.asStateFlow()
+    @Volatile private var closed = false
+    private var budget: Job? = null
+    private val server = ServerAddress.parse(access.server, allowLabHttp)
+    private val cookie = requireNotNull(access.cookie?.let { Cookie.parse(server.url, it) })
+    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false).connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS).writeTimeout(5, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS)
+        .addNetworkInterceptor { chain ->
+            val started = clock.monotonic()
+            chain.proceed(chain.request()).also { response ->
+                if (response.request.url.host == server.url.host) clock.observe(response.header("Date"), started)
+            }
+        }.build()
+    private val socket: Socket
+
+    init {
+        require(cookie.matches(server.url) && cookie.expiresAt > System.currentTimeMillis())
+        // The Java library declares String values, but its JSON encoder supports numbers.
+        // Protocol version MUST remain numeric to satisfy the server's literal schema.
+        @Suppress("UNCHECKED_CAST")
+        val auth = mapOf("deviceId" to deviceId, "deviceName" to "Hirmos Android", "deviceType" to "mobile",
+            "protocolVersion" to PROTOCOL_VERSION) as Map<String, String>
+        val options = IO.Options.builder().setForceNew(true).setMultiplex(false).setPath("/socket.io")
+            .setReconnection(true).setReconnectionAttempts(3).setReconnectionDelay(500)
+            .setReconnectionDelayMax(2000).setRandomizationFactor(.4).setTimeout(5000)
+            .setExtraHeaders(mapOf("Cookie" to listOf("${cookie.name}=${cookie.value}")))
+            .setAuth(auth).build().apply { callFactory = client; webSocketFactory = client }
+        socket = IO.socket(URI.create(server.origin), options)
+        socket.on(Socket.EVENT_CONNECT) { scope.launch {
+            if (!closed) { budget?.cancel(); mutable.value = SocketStatus.CONNECTED; sync(); log("connected") }
+        } }
+        socket.on(Socket.EVENT_DISCONNECT) { args -> scope.launch {
+            if (!closed) {
+                mutable.value = SocketStatus.DISCONNECTED
+                val reason = args.firstOrNull()?.toString()
+                log("disconnected")
+                if (reason == "io server disconnect") fail("El servidor cerró el acceso de reproducción.") else startBudget()
+            }
+        } }
+        socket.on(Socket.EVENT_CONNECT_ERROR) { args -> scope.launch {
+            if (!closed) {
+                mutable.value = SocketStatus.DISCONNECTED; log("connect_error")
+                val message = (args.firstOrNull() as? Exception)?.message.orEmpty()
+                if (message.contains("Authentication") || message.contains("update required") || message.contains("Device unavailable"))
+                    fail("No pudimos autorizar este dispositivo. Comprueba o renueva el acceso.")
+                else startBudget()
+            }
+        } }
+        for (name in listOf("playback:snapshot", "playback:state")) socket.on(name) { args ->
+            val value = args.firstOrNull() as? JSONObject
+            scope.launch { if (!closed) { if (value != null) snapshot(value) else fail("El servidor envió un estado incompatible.") } }
+        }
+        socket.on("playback:error") { args -> scope.launch {
+            if (!closed) {
+                val error = args.firstOrNull() as? JSONObject
+                when (error?.optString("code")) {
+                    "UNAUTHENTICATED", "UNAUTHORIZED", "SESSION_EXPIRED", "AUTHENTICATION_REQUIRED" ->
+                        fail("Tu acceso online terminó. Puedes renovarlo en la biblioteca.")
+                    // The API emits these alongside a conflict ACK/current snapshot,
+                    // or when a temporary session lookup fails. They do not revoke
+                    // authority. Let the bounded command/reconciliation path handle
+                    // the result; never cancel its ACK because of this advisory event.
+                    "PLAYBACK_CONFLICT" -> log("revision_conflict")
+                    "PLAYBACK_COMMAND_FAILED" -> log("command_failed")
+                    "PLAYBACK_UNAVAILABLE" -> log("service_unavailable")
+                    else -> { log("server_error"); fail("No pudimos confirmar el estado de reproducción.") }
+                }
+            }
+        } }
+        startBudget(); socket.connect()
+    }
+    private fun startBudget() {
+        if (budget?.isActive == true) return
+        budget = scope.launch { delay(30_000); if (status.value != SocketStatus.CONNECTED) fail("No pudimos reconectar. Conservamos tu cola en el servidor.") }
+    }
+    private fun fail(message: String) { close(); terminal(message) }
+    override fun sync() {
+        EventThread.exec { if (!closed && socket.connected()) socket.emit("playback:sync", JSONObject().put("lastRevision", JSONObject.NULL)) }
+    }
+    override suspend fun deliver(command: PlaybackCommand): JSONObject? = withTimeoutOrNull(12_000) {
+        for (attempt in 1..2) {
+            val connected = withTimeoutOrNull(4000) { status.first { it == SocketStatus.CONNECTED || it == SocketStatus.CLOSED } }
+            if (connected == SocketStatus.CLOSED || closed) return@withTimeoutOrNull null
+            if (connected != SocketStatus.CONNECTED) continue
+            val result = CompletableDeferred<JSONObject?>()
+            EventThread.exec {
+                if (closed || !socket.connected() || !result.isActive) result.complete(null)
+                else socket.emit(command.event, arrayOf(JSONObject(command.body)), object : AckWithTimeout(ackTimeoutMs) {
+                    override fun onSuccess(vararg args: Any?) { result.complete(args.firstOrNull() as? JSONObject) }
+                    override fun onTimeout() { result.complete(null) }
+                })
+            }
+            val reply = try { withTimeoutOrNull(ackTimeoutMs + 100) { result.await() } }
+                finally { result.cancel() }
+            if (reply != null) return@withTimeoutOrNull reply
+            log("ack_timeout_$attempt")
+            if (attempt == 1) delay(250L + kotlin.random.Random.nextLong(250))
+        }
+        sync(); null
+    }
+    override fun close() {
+        if (closed) return
+        closed = true; budget?.cancel(); mutable.value = SocketStatus.CLOSED
+        socket.off(); socket.disconnect()
+        client.dispatcher.cancelAll(); client.connectionPool.evictAll()
+    }
+    private fun log(outcome: String) { Log.i("HirmosSocket", "provider=hirmos outcome=$outcome") }
+}

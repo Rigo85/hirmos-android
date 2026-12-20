@@ -1,0 +1,228 @@
+package org.hirmos.android
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.hirmos.android.network.*
+import org.hirmos.android.online.*
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+
+@RunWith(AndroidJUnit4::class)
+class OnlinePlaybackTest {
+    @Test fun partialQueueRevisionAndStaleSnapshots() {
+        val reducer = SnapshotReducer()
+        assertNotNull(reducer.accept(wire()))
+        assertEquals(1L, reducer.accept(wire(0))!!.revision)
+        val partial = wire(2).apply { remove("queue") }
+        assertEquals(2, reducer.accept(partial)!!.queue.size)
+        assertNull(reducer.accept(wire(3).apply { remove("queue"); put("queueRevision", 2) }))
+        assertEquals(2L, reducer.value!!.revision)
+    }
+    @Test fun rejectsProtocolAndMismatchedCurrentEntry() {
+        for (bad in listOf(wire().put("protocolVersion", 5), wire().put("currentTrackRef", "unexpected"))) {
+            try { SnapshotReducer().accept(bad); fail("Invalid wire accepted") } catch (_: IllegalArgumentException) {}
+        }
+    }
+    @Test fun leaseUsesMonotonicTimeAndIgnoresLongPollDelay() {
+        var elapsed = 0L
+        val clock = LeaseClock { elapsed }
+        assertEquals(0L, clock.remaining(EPOCH + 30_000))
+        clock.observe(DATE, 0)
+        assertEquals(29_000L, clock.remaining(EPOCH + 30_000))
+        elapsed = 20_000; clock.observe(DATE, 0)
+        assertEquals(9000L, clock.remaining(EPOCH + 30_000))
+        elapsed = 31_000
+        assertEquals(0L, clock.remaining(EPOCH + 30_000))
+    }
+    @Test fun restoredOwnershipDoesNotAutoplay() = trial { h ->
+        h.emit(wire(owner = DEVICE)); delay(100)
+        assertFalse(h.audio.wantsPlayback)
+        assertFalse(h.view.state.value.ownsAudio)
+    }
+    @Test fun naturalEndWaitsForAckThenChangesTrack() = trial { h ->
+        h.start()
+        onMain { h.audio.end = true; h.audio.position = 180_000; h.coordinator.audioChanged() }
+        val request = h.next()
+        assertEquals("ended", JSONObject(request.command.body).getString("reason"))
+        assertTrue(h.guard.held)
+        assertEquals("a", h.audio.track)
+        request.ack.complete(reply(wire(3, owner = DEVICE, second = true)))
+        h.await { h.audio.track == "b" && h.audio.wantsPlayback && !h.guard.held }
+    }
+    @Test fun pauseDuringEndAckKeepsNewTrackSilent() = trial { h ->
+        h.start()
+        onMain { h.audio.end = true; h.coordinator.audioChanged() }
+        val end = h.next()
+        onMain { h.coordinator.control("pause") }
+        end.ack.complete(reply(wire(3, owner = DEVICE, second = true)))
+        val pause = h.next()
+        assertEquals("pause", JSONObject(pause.command.body).getString("action"))
+        assertFalse(h.audio.wantsPlayback)
+        pause.ack.complete(reply(wire(4, owner = DEVICE, second = true).put("status", "paused")))
+        h.await { !h.view.state.value.busy }
+        assertFalse(h.audio.wantsPlayback)
+    }
+    @Test fun transferFencesAudioAndLateAckCannotReacquire() = trial { h ->
+        h.start()
+        onMain { h.coordinator.control("play") }
+        val request = h.next()
+        h.emit(wire(5, owner = OTHER).put("leaseEpoch", 2))
+        h.await { !h.audio.wantsPlayback }
+        request.ack.complete(reply(wire(3, owner = DEVICE)))
+        h.await { !h.view.state.value.busy }
+        assertFalse(h.view.state.value.ownsAudio)
+        assertNull(h.audio.track)
+    }
+    @Test fun confirmedPauseStillAllowsLaterRemotePlay() = trial { h ->
+        h.start()
+        onMain { h.coordinator.control("pause") }
+        h.next().ack.complete(reply(wire(3, owner = DEVICE).put("status", "paused")))
+        h.await { !h.view.state.value.busy }
+        assertFalse(h.audio.wantsPlayback)
+        h.emit(wire(4, owner = DEVICE))
+        h.await { h.audio.wantsPlayback }
+    }
+    @Test fun manualNextIsNotLostWhileProgressReportAwaitsAck() = trial { h ->
+        h.start()
+        h.elapsed = 5000
+        val heartbeat = h.next()
+        assertEquals("playback:update", heartbeat.command.event)
+        onMain { h.coordinator.control("next") }
+        heartbeat.ack.complete(reply(wire(3, owner = DEVICE)))
+        val next = h.next()
+        assertEquals("next", JSONObject(next.command.body).getString("action"))
+        next.ack.complete(reply(wire(4, owner = DEVICE, second = true)))
+        h.await { h.audio.track == "b" && h.audio.wantsPlayback && !h.view.state.value.busy }
+    }
+    @Test fun disconnectKeepsBufferedAudioOnlyUntilLeaseExpires() = trial { h ->
+        h.start()
+        h.transport.status.value = SocketStatus.DISCONNECTED
+        delay(100)
+        assertTrue(h.audio.wantsPlayback)
+        h.elapsed = 61_000
+        h.await { !h.audio.wantsPlayback }
+        assertFalse(h.view.state.value.ownsAudio)
+    }
+    @Test fun metadataThatArrivesAfterTransferCannotStartAudio() = trial(holdLookup = true) { h ->
+        h.emit(wire(owner = DEVICE))
+        onMain { h.coordinator.claim() }
+        h.next().ack.complete(reply(wire(2, owner = DEVICE)))
+        h.await { h.lookupStarted }
+        h.emit(wire(3, owner = OTHER).put("leaseEpoch", 2))
+        h.lookup.complete(RemoteTrack("a", "A", "Artist", 180_000))
+        delay(200)
+        assertNull(h.audio.track)
+        assertFalse(h.audio.wantsPlayback)
+    }
+    @Test fun endVersionConflictRebasesOnceButNotAfterChangedAnchor() = trial { h ->
+        h.start()
+        onMain { h.audio.end = true; h.coordinator.audioChanged() }
+        val first = h.next()
+        first.ack.complete(reply(wire(3, owner = DEVICE), "conflict"))
+        val second = h.next()
+        assertNotEquals(JSONObject(first.command.body).getString("commandId"), JSONObject(second.command.body).getString("commandId"))
+        second.ack.complete(reply(wire(4, owner = OTHER).put("leaseEpoch", 2), "conflict"))
+        h.await { !h.view.state.value.busy }
+        assertFalse(h.guard.held)
+        assertFalse(h.audio.wantsPlayback)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+    @Test fun publicFixtureMatchesNativeProtocolParser() {
+        val fixture = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
+            .open("online-contract.json").bufferedReader().use { JSONObject(it.readText()) }
+        val state = SnapshotReducer().accept(fixture.getJSONObject("playback"))!!
+        assertEquals(fixture.getJSONObject("album").getJSONArray("tracks").getJSONObject(0).getString("id"), state.track)
+        assertEquals(0, state.index)
+    }
+    @Test fun failureIsReportedOnceAndRetryAfterIsPreserved() = trial { h ->
+        h.start()
+        onMain { h.coordinator.audioFailed("service_unavailable", 10_000); h.coordinator.audioFailed("service_unavailable", 10_000) }
+        val request = h.next()
+        assertEquals(10_000, JSONObject(request.command.body).getJSONObject("failure").getInt("retryAfterMs"))
+        request.ack.complete(reply(wire(3, owner = DEVICE).put("status", "paused").put("renderPhase", "error")))
+        h.await { !h.view.state.value.busy }
+        assertFalse(h.audio.wantsPlayback)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+
+    private fun trial(holdLookup: Boolean = false, action: suspend (Harness) -> Unit) = runBlocking {
+        val harness = onMain { Harness(holdLookup) }
+        try { withTimeout(12_000) { action(harness) } } finally { onMain { harness.coordinator.close() } }
+    }
+    private class Harness(holdLookup: Boolean) {
+        var elapsed = 0L
+        val audio = Audio(); val guard = Guard(); val view = OnlinePlaybackProjection()
+        val transport = Transport()
+        val lookup = CompletableDeferred<RemoteTrack>()
+        var lookupStarted = false
+        lateinit var receive: (JSONObject) -> Unit
+        val coordinator = OnlineCoordinator(DEVICE, LeaseClock { elapsed }.apply { observe(DATE, 0) }, audio, guard, view,
+            { ref -> lookupStarted = true; if (holdLookup) lookup.await() else RemoteTrack(ref, ref.uppercase(), "Artist", 180_000) },
+            { _, snapshot, _ -> receive = snapshot; transport })
+        suspend fun emit(value: JSONObject) { onMain { receive(value) }; await { view.state.value.snapshot?.revision == value.getLong("revision") } }
+        suspend fun next() = withTimeout(3000) { transport.requests.receive() }
+        suspend fun await(condition: () -> Boolean) { withTimeout(4000) { while (!onMain(condition)) delay(20) } }
+        suspend fun start() {
+            emit(wire())
+            onMain { coordinator.claim() }
+            next().ack.complete(reply(wire(2, owner = DEVICE)))
+            await { audio.wantsPlayback && !view.state.value.busy }
+        }
+    }
+    private class Request(val command: PlaybackCommand, val ack: CompletableDeferred<JSONObject?>)
+    private class Transport : PlaybackTransport {
+        override val status = MutableStateFlow(SocketStatus.CONNECTED)
+        val requests = Channel<Request>(Channel.UNLIMITED)
+        override suspend fun deliver(command: PlaybackCommand): JSONObject? {
+            val ack = CompletableDeferred<JSONObject?>(); requests.send(Request(command, ack)); return ack.await()
+        }
+        override fun sync() {}
+        override fun close() { status.value = SocketStatus.CLOSED }
+    }
+    private class Audio : OnlineAudio {
+        override var position = 0L
+        override val playing get() = wantsPlayback && !end
+        override var wantsPlayback = false
+        override val buffering = false
+        var end = false
+        override val ended get() = end
+        override val suppressed = false
+        var track: String? = null
+        override fun load(track: RemoteTrack, attempt: Int, position: Long) { this.track = track.id; this.position = position; end = false }
+        override fun play() { wantsPlayback = true }
+        override fun pause() { wantsPlayback = false }
+        override fun clear() { pause(); track = null; end = false; position = 0 }
+    }
+    private class Guard : TransitionGuard {
+        var held = false
+        override fun acquire(timeoutMs: Long) { held = true }
+        override fun release() { held = false }
+    }
+    companion object {
+        private const val DEVICE = "10000000-0000-4000-8000-000000000001"
+        private const val OTHER = "10000000-0000-4000-8000-000000000002"
+        private const val ITEM_A = "20000000-0000-4000-8000-000000000001"
+        private const val ITEM_B = "20000000-0000-4000-8000-000000000002"
+        private const val EPOCH = 1_800_000_000_000L
+        private val DATE = DateTimeFormatter.RFC_1123_DATE_TIME.format(Instant.ofEpochMilli(EPOCH).atZone(ZoneOffset.UTC))
+        private suspend fun <T> onMain(action: () -> T): T = withContext(Dispatchers.Main) { action() }
+        private fun reply(wire: JSONObject, status: String = "accepted") = JSONObject().put("status", status).put("snapshot", wire)
+        private fun wire(revision: Int = 1, owner: String? = null, second: Boolean = false): JSONObject = JSONObject()
+            .put("protocolVersion", 6).put("sessionId", "30000000-0000-4000-8000-000000000001")
+            .put("revision", revision).put("queueRevision", 1).put("leaseEpoch", 1).put("attempt", 1)
+            .put("currentQueueItemId", if (second) ITEM_B else ITEM_A).put("currentTrackRef", if (second) "b" else "a")
+            .put("playbackInstanceId", if (second) "40000000-0000-4000-8000-000000000002" else "40000000-0000-4000-8000-000000000001")
+            .put("activeDeviceId", owner ?: JSONObject.NULL).put("leaseExpiresAt", Instant.ofEpochMilli(EPOCH + 60_000).toString())
+            .put("status", "playing").put("renderPhase", "playing").put("repeatMode", "off").put("positionMs", 0)
+            .put("queue", JSONArray().put(JSONObject().put("id", ITEM_A).put("trackRef", "a"))
+                .put(JSONObject().put("id", ITEM_B).put("trackRef", "b")))
+    }
+}

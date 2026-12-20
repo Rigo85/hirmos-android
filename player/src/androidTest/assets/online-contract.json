@@ -1,0 +1,67 @@
+{
+  "session": {
+    "user": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "email": "listener@example.test",
+      "displayName": "Prueba",
+      "role": "user"
+    },
+    "expiresAt": "2030-01-01T00:00:00.000Z"
+  },
+  "album": {
+    "id": "album-reference",
+    "name": "Álbum de prueba",
+    "artist": "Artista de prueba",
+    "artistId": "artist-reference",
+    "coverUrl": null,
+    "songCount": 1,
+    "durationMs": 18000,
+    "year": 2026,
+    "genre": null,
+    "genres": [],
+    "favorite": false,
+    "playCount": null,
+    "lastPlayedAt": null,
+    "tracks": [
+      {
+        "id": "track-reference",
+        "title": "Primera señal",
+        "artist": "Artista de prueba",
+        "artistId": "artist-reference",
+        "album": "Álbum de prueba",
+        "albumId": "album-reference",
+        "durationMs": 18000,
+        "coverUrl": null,
+        "year": 2026,
+        "genres": [],
+        "favorite": false
+      }
+    ]
+  },
+  "playback": {
+    "protocolVersion": 6,
+    "sessionId": "30000000-0000-4000-8000-000000000001",
+    "revision": 1,
+    "queueRevision": 1,
+    "leaseEpoch": 1,
+    "attempt": 1,
+    "currentQueueItemId": "20000000-0000-4000-8000-000000000001",
+    "currentTrackRef": "track-reference",
+    "playbackInstanceId": "40000000-0000-4000-8000-000000000001",
+    "activeDeviceId": "10000000-0000-4000-8000-000000000001",
+    "leaseExpiresAt": "2030-01-01T00:00:30.000Z",
+    "status": "playing",
+    "renderPhase": "playing",
+    "repeatMode": "off",
+    "positionMs": 0,
+    "positionObservedAt": "2030-01-01T00:00:00.000Z",
+    "queue": [
+      {
+        "id": "20000000-0000-4000-8000-000000000001",
+        "trackRef": "track-reference",
+        "ordinal": 0,
+        "origin": "context"
+      }
+    ]
+  }
+}

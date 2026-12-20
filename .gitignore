@@ -1,0 +1,17 @@
+# Android tooling and generated output
+.gradle/
+.kotlin/
+**/build/
+local.properties
+captures/
+*.apk
+*.aab
+*.apks
+*.hprof
+
+# Signing and machine-specific configuration
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+config.local.properties
