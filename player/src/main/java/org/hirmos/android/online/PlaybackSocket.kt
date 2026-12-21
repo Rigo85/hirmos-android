@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit
 enum class SocketStatus { CONNECTING, CONNECTED, DISCONNECTED, CLOSED }
 interface PlaybackTransport {
     val status: kotlinx.coroutines.flow.StateFlow<SocketStatus>
+    /** Changes on every successful handshake, even if StateFlow conflates a brief outage. */
+    val connectionId: Long
     fun sync()
     suspend fun deliver(command: PlaybackCommand): JSONObject?
     fun close()
@@ -33,6 +35,8 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
 ) : PlaybackTransport {
     private val mutable = MutableStateFlow(SocketStatus.CONNECTING)
     override val status = mutable.asStateFlow()
+    override var connectionId = 0L
+        private set
     @Volatile private var closed = false
     private var budget: Job? = null
     private val server = ServerAddress.parse(access.server, allowLabHttp)
@@ -62,7 +66,7 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
             .setAuth(auth).build().apply { callFactory = client; webSocketFactory = client }
         socket = IO.socket(URI.create(server.origin), options)
         socket.on(Socket.EVENT_CONNECT) { scope.launch {
-            if (!closed) { budget?.cancel(); mutable.value = SocketStatus.CONNECTED; sync(); log("connected") }
+            if (!closed) { budget?.cancel(); connectionId++; mutable.value = SocketStatus.CONNECTED; sync(); log("connected") }
         } }
         socket.on(Socket.EVENT_DISCONNECT) { args -> scope.launch {
             if (!closed) {

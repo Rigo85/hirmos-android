@@ -34,12 +34,16 @@ reproductor ampliado y panel de cola. Tocar el título de la barra abre los cont
 de progreso, anterior/siguiente y repetición. Atrás cierra primero la vista ampliada
 o el panel. El aspecto sigue la paleta y el logo de Hirmos, con componentes nativos.
 
-Online usa una fachada Media3 sobre un reproductor de una pista: el final natural
-solicita Siguiente al servidor, con un bloqueo parcial de CPU limitado a12s durante
-la transición. Una desconexión del socket conserva el buffer mientras siga vigente
-el permiso de reproducción; transferencia o vencimiento detienen el audio. Los
-snapshots antiguos no recuperan autoridad y los comandos no quedan en una cola de
-emisiones para ejecutarse mucho después. Solo una acción explícita reclama audio.
+En línea, Media3 reproduce una pista por vez. Al terminar, el servicio pide la
+siguiente al servidor. Si el canal de control se corta antes de enviar la orden,
+espera el estado completo de la nueva conexión. Solo avanza si conserva el
+control y siguen vigentes la misma ejecución, cola y repetición. Una pausa o
+transferencia cancela el avance pendiente. La espera y el envío comparten un
+máximo de 12 segundos desde el final de la pista, limitado también por el permiso
+de reproducción. El bloqueo parcial de CPU respeta ese mismo límite.
+
+Las órdenes ya enviadas conservan su identificador ante un reintento por falta
+de confirmación. Solo una acción explícita del usuario reclama el audio.
 La interfaz permite reproducir, pausar, buscar posición, anterior/siguiente y
 repetir; confirma reemplazos cuando la cola tiene ediciones manuales. Todavía no
 incluye la gestión completa de colas, artistas, favoritos ni descargas nativas.
@@ -97,8 +101,9 @@ node apk/tools/verify-online-contract.mjs # desde la raíz del repositorio app
 ```
 
 `OnlinePlaybackTest` cubre autoridad/lease, snapshots parciales y antiguos,
-transferencias, fin→confirmación, pausa mientras llega un ACK, reanudación remota
-y cargas tardías. `OnlineServiceIntegrationTest` usa la API real del laboratorio
+transferencias, fin de pista durante una desconexión, espera de estado completo,
+pausa durante la confirmación, reanudación remota y cargas tardías.
+`OnlineServiceIntegrationTest` usa la API real del laboratorio
 con audio sintético para verificar transferencia, idempotencia, seek/repetición y
 Siguiente con pantalla apagada y sin Activity/controlador UI. Necesita los mismos
 argumentos explícitos de laboratorio que la prueba HTTP. Se omite si no se indican;

@@ -57,6 +57,77 @@ class OnlinePlaybackTest {
         request.ack.complete(reply(wire(3, owner = DEVICE, second = true)))
         h.await { h.audio.track == "b" && h.audio.wantsPlayback && !h.guard.held }
     }
+    @Test fun reconnectAfterBufferedEndAdvancesOnceAfterFreshSnapshot() = trial { h ->
+        h.start()
+        h.finishDisconnected()
+        h.transport.reconnect()
+        h.await { h.view.state.value.connected }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        h.emit(wire(3, owner = DEVICE).apply { remove("queue") })
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        h.emit(wire(3, owner = DEVICE))
+        val end = h.next()
+        assertEquals("ended", JSONObject(end.command.body).getString("reason"))
+        assertEquals(3L, JSONObject(end.command.body).getLong("expectedRevision"))
+        h.emit(wire(4, owner = DEVICE))
+        end.ack.complete(reply(wire(5, owner = DEVICE, second = true)))
+        h.await { h.audio.track == "b" && h.audio.playing && !h.guard.held }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+    @Test fun reconnectNeverAdvancesAfterRemoteChanges() {
+        val alternatives = listOf(
+            wire(3, owner = DEVICE).put("status", "paused"),
+            wire(3, owner = OTHER).put("leaseEpoch", 2),
+            wire(3, owner = DEVICE).put("queueRevision", 2),
+            wire(3, owner = DEVICE).put("attempt", 2),
+            wire(3, owner = DEVICE).put("repeatMode", "one"),
+            wire(3, owner = DEVICE, second = true)
+        )
+        for (state in alternatives) trial { h ->
+            h.start(); h.finishDisconnected()
+            assertTrue(h.guard.held)
+            h.transport.reconnect()
+            h.emit(state)
+            h.await { !h.guard.held }
+            assertTrue(h.transport.requests.tryReceive().isFailure)
+        }
+    }
+    @Test fun localPauseCancelsUnsentEndEvenAfterReconnect() = trial { h ->
+        h.start(); h.finishDisconnected()
+        onMain { h.coordinator.control("pause") }
+        h.transport.reconnect()
+        h.emit(wire(3, owner = DEVICE))
+        assertFalse(h.guard.held)
+        assertFalse(h.audio.playing)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+    @Test fun endCannotOutliveOriginalBudgetOrLease() {
+        for (elapsed in listOf(12_001L, 61_000L)) trial { h ->
+            h.start(); h.finishDisconnected()
+            h.elapsed = elapsed
+            h.transport.reconnect()
+            h.emit(wire(3, owner = DEVICE))
+            h.await { !h.guard.held }
+            assertTrue(h.transport.requests.tryReceive().isFailure)
+        }
+    }
+    @Test fun endWhileHeartbeatInFlightUsesNewStateExactlyOnce() = trial { h ->
+        h.start()
+        h.elapsed = 5000
+        val heartbeat = h.next()
+        h.finishDisconnected()
+        h.transport.reconnect()
+        heartbeat.ack.complete(reply(wire(3, owner = DEVICE)))
+        h.await { !h.view.state.value.busy }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        h.emit(wire(4, owner = DEVICE))
+        val end = h.next()
+        assertEquals(4L, JSONObject(end.command.body).getLong("expectedRevision"))
+        h.emit(wire(5, owner = DEVICE, second = true))
+        end.ack.complete(null)
+        h.await { h.audio.track == "b" && !h.guard.held }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
     @Test fun pauseDuringEndAckKeepsNewTrackSilent() = trial { h ->
         h.start()
         onMain { h.audio.end = true; h.coordinator.audioChanged() }
@@ -170,6 +241,15 @@ class OnlinePlaybackTest {
         suspend fun emit(value: JSONObject) { onMain { receive(value) }; await { view.state.value.snapshot?.revision == value.getLong("revision") } }
         suspend fun next() = withTimeout(3000) { transport.requests.receive() }
         suspend fun await(condition: () -> Boolean) { withTimeout(4000) { while (!onMain(condition)) delay(20) } }
+        suspend fun finishDisconnected() {
+            onMain {
+                transport.status.value = SocketStatus.DISCONNECTED
+                audio.end = true; audio.position = 180_000
+                coordinator.audioChanged()
+            }
+            await { !view.state.value.connected }
+            assertTrue(transport.requests.tryReceive().isFailure)
+        }
         suspend fun start() {
             emit(wire())
             onMain { coordinator.claim() }
@@ -179,6 +259,8 @@ class OnlinePlaybackTest {
     }
     private class Request(val command: PlaybackCommand, val ack: CompletableDeferred<JSONObject?>)
     private class Transport : PlaybackTransport {
+        override var connectionId = 1L
+        fun reconnect() { connectionId++; status.value = SocketStatus.CONNECTED }
         override val status = MutableStateFlow(SocketStatus.CONNECTED)
         val requests = Channel<Request>(Channel.UNLIMITED)
         override suspend fun deliver(command: PlaybackCommand): JSONObject? {

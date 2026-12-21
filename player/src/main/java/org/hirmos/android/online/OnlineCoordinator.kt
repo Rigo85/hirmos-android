@@ -29,6 +29,9 @@ class OnlineCoordinator(
     private var loadingAnchor: PlaybackAnchor? = null
     private var loaded: PlaybackAnchor? = null
     private var ended: PlaybackAnchor? = null
+    private data class PendingEnd(val state: PlaybackSnapshot, val deadline: Long, val timer: Job)
+    private var pendingEnd: PendingEnd? = null
+    private var synchronizedConnection: Long? = null
     private var pauseRequested = false
     private var pendingPause = false
     private var pendingControl: Triple<PlaybackAnchor, String, Long?>? = null
@@ -42,7 +45,11 @@ class OnlineCoordinator(
     private val metadata = object : LinkedHashMap<String, RemoteTrack>(64, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RemoteTrack>?) = size > 128
     }
-    private val transport = transportFactory(scope, { wire -> scope.launch { accept(wire) } }, ::terminal)
+    private val transport = transportFactory(scope, ::receiveSnapshot, ::terminal)
+    private fun receiveSnapshot(wire: JSONObject) {
+        val connection = transport.connectionId
+        scope.launch { accept(wire, connection) }
+    }
     val snapshot get() = current
     val active get() = !stopped
     fun owns(snapshot: PlaybackSnapshot? = current): Boolean = snapshot != null && !stopped && !blocked &&
@@ -57,6 +64,7 @@ class OnlineCoordinator(
 
     fun selectAlbum(album: RemoteAlbum, index: Int = 0, replacement: Long? = null) {
         if (work?.isActive == true || album.tracks.isEmpty() || album.tracks.size > 5000 || index !in album.tracks.indices) return
+        cancelPendingEnd()
         album.tracks.forEach { metadata[it.id] = it }
         pendingAlbum = album to index
         execute(userIntent = true) { before ->
@@ -73,6 +81,7 @@ class OnlineCoordinator(
     fun claim() { execute(userIntent = true) { PlaybackCommand.create("claim", it) } }
     fun control(action: String, position: Long? = null) {
         require(action in setOf("play", "pause", "next", "previous", "seek", "retry"))
+        cancelPendingEnd()
         if (action == "retry" && current?.retryAt?.let { clock.remaining(it) > 0 } == true) {
             update(message = "El servidor pidió esperar antes de reintentar."); return
         }
@@ -106,19 +115,44 @@ class OnlineCoordinator(
     fun audioChanged() {
         if (stopped) return
         val state = current ?: return
-        if (audio.ended && owns(state) && loaded == state.anchor && state.status == "playing" && ended != state.anchor) {
+        if (audio.ended && owns(state) && loaded == state.anchor && state.status == "playing" &&
+            !pauseRequested && ended != state.anchor && failurePending == null) {
             ended = state.anchor
             // Acquired synchronously from ExoPlayer's end callback, before any coroutine/ACK wait.
-            guard.acquire(minOf(12_000, clock.remaining(state.expiresAt)))
-            if (work?.isActive != true) sendEnd(state) else scope.launch {
-                work?.join()
-                if (current?.anchor == state.anchor && owns() && !pauseRequested) sendEnd(state) else guard.release()
-            }
+            val budget = minOf(12_000L, clock.remaining(state.expiresAt))
+            val deadline = clock.monotonic() + budget
+            guard.acquire(budget)
+            pendingEnd = PendingEnd(state, deadline, scope.launch {
+                delay(budget.coerceAtLeast(1))
+                cancelPendingEnd()
+                update(message = "No pudimos avanzar a tiempo. Revisa la conexión y pulsa Siguiente.")
+            })
+            resumePendingEnd()
         }
         update()
     }
-    private fun sendEnd(state: PlaybackSnapshot) {
-        execute(expected = state.anchor, transition = true) { before -> PlaybackCommand.create("control", before) {
+    private fun cancelPendingEnd() {
+        val pending = pendingEnd ?: return
+        pendingEnd = null
+        pending.timer.cancel()
+        guard.release()
+    }
+
+    // Only unsent ends wait here. Once handed off, the transport owns retries with the same UUID.
+    private fun resumePendingEnd() {
+        val pending = pendingEnd ?: return
+        val state = current ?: return cancelPendingEnd()
+        val remaining = minOf(pending.deadline - clock.monotonic(), clock.remaining(state.expiresAt))
+        if (remaining <= 0 || !owns(state) || pauseRequested || failurePending != null ||
+            state.session != pending.state.session || state.anchor != pending.state.anchor ||
+            state.queueRevision != pending.state.queueRevision || state.repeat != pending.state.repeat ||
+            state.status != "playing" || state.phase in setOf("error", "blocked") || loaded != state.anchor)
+            return cancelPendingEnd()
+        if (work?.isActive == true || transport.status.value != SocketStatus.CONNECTED ||
+            synchronizedConnection != transport.connectionId) return
+        pendingEnd = null
+        pending.timer.cancel()
+        execute(expected = state.anchor, transition = true, timeoutMs = remaining) { before -> PlaybackCommand.create("control", before) {
             put("action", "next"); put("reason", "ended"); put("anchor", before.anchor.json())
             put("positionMs", audio.position.coerceIn(0, 86_400_000))
         } }
@@ -126,6 +160,7 @@ class OnlineCoordinator(
     fun audioFailed(code: String, retryAfterMs: Long = 0, phase: String = "stream") {
         val state = current ?: return
         if (!owns() || (phase != "metadata" && loaded != state.anchor) || failurePending == state.anchor) return
+        cancelPendingEnd()
         failurePending = state.anchor
         audio.pause()
         scope.launch {
@@ -142,6 +177,7 @@ class OnlineCoordinator(
     fun systemPause() { if (owns()) control("pause") }
 
     private fun execute(userIntent: Boolean = false, expected: PlaybackAnchor? = null, transition: Boolean = false,
+        timeoutMs: Long = 12_000,
         build: (PlaybackSnapshot) -> PlaybackCommand) {
         if (stopped || blocked || work?.isActive == true) { if (transition) guard.release(); return }
         val before = current
@@ -153,7 +189,7 @@ class OnlineCoordinator(
         update(busy = true, message = null)
         work = scope.launch {
             try {
-                withTimeout(12_000) {
+                withTimeout(timeoutMs) {
                     var basis: PlaybackSnapshot = before
                     for (logicalAttempt in 0..1) {
                         val command = build(basis)
@@ -187,7 +223,8 @@ class OnlineCoordinator(
                         // Only a version-only conflict of the same execution/queue can be rebased once.
                         if (logicalAttempt == 0 && error.isNullOrEmpty() && next.session == before.session &&
                             next.anchor == before.anchor && next.queueRevision == before.queueRevision &&
-                            (!transition || (owns(next) && next.status == "playing"))) { basis = next; continue }
+                            (!transition || (owns(next) && !pauseRequested && next.status == "playing" &&
+                                next.repeat == before.repeat && next.phase !in setOf("error", "blocked")))) { basis = next; continue }
                         update(message = if (error == "RETRY_LATER") "El servidor pidió esperar antes de reintentar."
                             else "El estado cambió en otro dispositivo. Revisa la cola y vuelve a intentar.")
                     }
@@ -206,17 +243,21 @@ class OnlineCoordinator(
                         if (!blocked && current?.anchor == anchor) control(action, position)
                         else update(message = "La pista cambió mientras llegaba la orden. Revisa la reproducción.")
                     }
+                    resumePendingEnd()
                 }
             }
         }
     }
 
-    private suspend fun accept(wire: JSONObject): PlaybackSnapshot? {
+    private suspend fun accept(wire: JSONObject, connection: Long? = null): PlaybackSnapshot? {
         if (stopped || blocked) return null
         return try { reduction.withLock {
             val next = withContext(Dispatchers.Default) { reducer.accept(wire) }
             if (next == null) { transport.sync(); return@withLock null }
+            if (connection == transport.connectionId && wire.has("queue") && wire.getLong("revision") == next.revision)
+                synchronizedConnection = connection
             current = next
+            resumePendingEnd()
             reconcile(); next
         } } catch (e: CancellationException) { throw e }
         catch (_: Exception) { terminal("El servidor envió un estado incompatible. Actualiza la aplicación."); null }
@@ -267,6 +308,7 @@ class OnlineCoordinator(
     }
     private fun tick() {
         val state = current ?: return
+        resumePendingEnd()
         if (!owns(state)) {
             if (loaded != null) { permitEpoch = null; loading?.cancel(); loaded = null; guard.release(); audio.clear()
                 update(message = "El control local terminó. Pulsa Reproducir aquí para continuar.") }
@@ -299,11 +341,13 @@ class OnlineCoordinator(
     }
     private fun terminal(message: String) {
         if (stopped) return
+        cancelPendingEnd()
         blocked = true; permitEpoch = null; pendingPause = false; pendingControl = null; work?.cancel(); loading?.cancel(); loaded = null; guard.release(); audio.clear()
         transport.close(); update(message = message, busy = false, connected = false)
         Log.w("HirmosOnline", "provider=hirmos outcome=terminal")
     }
     suspend fun detach() {
+        cancelPendingEnd()
         pauseRequested = true; audio.pause(); guard.release()
         work?.cancelAndJoin()
         val state = current
