@@ -11,6 +11,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import okhttp3.Cookie
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
 import org.hirmos.android.network.AccessRecord
 import org.hirmos.android.network.ServerAddress
 import org.json.JSONObject
@@ -18,6 +23,27 @@ import java.net.URI
 import java.util.concurrent.TimeUnit
 
 enum class SocketStatus { CONNECTING, CONNECTED, DISCONNECTED, CLOSED }
+
+/** Engine.IO 2.1 waits for onClosed. Complete a peer-initiated close so OkHttp
+ * delivers that callback without waiting for the peer's TCP timeout. */
+internal class PlaybackWebSockets(private val client: WebSocket.Factory) : WebSocket.Factory {
+    override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket =
+        client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) = listener.onOpen(webSocket, response)
+            override fun onMessage(webSocket: WebSocket, text: String) = listener.onMessage(webSocket, text)
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) = listener.onMessage(webSocket, bytes)
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                listener.onClosing(webSocket, code, reason)
+                // A peer may omit the status (1005), which cannot be echoed on the wire.
+                webSocket.close(1000, null)
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) =
+                listener.onClosed(webSocket, code, reason)
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+                listener.onFailure(webSocket, t, response)
+        })
+}
+
 interface PlaybackTransport {
     val status: kotlinx.coroutines.flow.StateFlow<SocketStatus>
     /** Changes on every successful handshake, even if StateFlow conflates a brief outage. */
@@ -63,7 +89,7 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
             .setReconnection(true).setReconnectionAttempts(3).setReconnectionDelay(500)
             .setReconnectionDelayMax(2000).setRandomizationFactor(.4).setTimeout(5000)
             .setExtraHeaders(mapOf("Cookie" to listOf("${cookie.name}=${cookie.value}")))
-            .setAuth(auth).build().apply { callFactory = client; webSocketFactory = client }
+            .setAuth(auth).build().apply { callFactory = client; webSocketFactory = PlaybackWebSockets(client) }
         socket = IO.socket(URI.create(server.origin), options)
         socket.on(Socket.EVENT_CONNECT) { scope.launch {
             if (!closed) { budget?.cancel(); connectionId++; mutable.value = SocketStatus.CONNECTED; sync(); log("connected") }

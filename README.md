@@ -41,6 +41,8 @@ control y siguen vigentes la misma ejecución, cola y repetición. Una pausa o
 transferencia cancela el avance pendiente. La espera y el envío comparten un
 máximo de 12 segundos desde el final de la pista, limitado también por el permiso
 de reproducción. El bloqueo parcial de CPU respeta ese mismo límite.
+Si el servidor inicia el cierre del WebSocket, el cliente lo confirma para
+que el transporte detecte la desconexión y pueda reconectar enseguida.
 
 Las órdenes ya enviadas conservan su identificador ante un reintento por falta
 de confirmación. Solo una acción explícita del usuario reclama el audio.
@@ -100,7 +102,8 @@ también se valida contra los esquemas del servidor después de compilar contrac
 node apk/tools/verify-online-contract.mjs # desde la raíz del repositorio app
 ```
 
-`OnlinePlaybackTest` cubre autoridad/lease, snapshots parciales y antiguos,
+`OnlinePlaybackTest` cubre el cierre del WebSocket por el servidor,
+autoridad de reproducción, estados parciales y antiguos,
 transferencias, fin de pista durante una desconexión, espera de estado completo,
 pausa durante la confirmación, reanudación remota y cargas tardías.
 `OnlineServiceIntegrationTest` usa la API real del laboratorio

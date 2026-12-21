@@ -4,6 +4,13 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.OkHttpClient
+import okhttp3.Request as HttpRequest
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.hirmos.android.network.*
 import org.hirmos.android.online.*
 import org.json.JSONArray
@@ -17,6 +24,31 @@ import java.time.format.DateTimeFormatter
 
 @RunWith(AndroidJUnit4::class)
 class OnlinePlaybackTest {
+    @Test fun peerCloseReachesEngineWithoutWaitingForTcpTimeout() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send("before-close")
+                    webSocket.close(1001, "leaving")
+                }
+            }).build())
+            server.start()
+            val message = CompletableDeferred<String>()
+            val closed = CompletableDeferred<Int>()
+            val request = HttpRequest.Builder().url(server.url("/").toString().replace("localhost", "127.0.0.1")).build()
+            val socket = PlaybackWebSockets(OkHttpClient()).newWebSocket(request, object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) { message.complete(text) }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { closed.complete(code) }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    closed.completeExceptionally(t)
+                }
+            })
+            try {
+                assertEquals(1001, withTimeout(4000) { closed.await() })
+                assertEquals("before-close", withTimeout(1000) { message.await() })
+            } finally { socket.cancel() }
+        }
+    }
     @Test fun partialQueueRevisionAndStaleSnapshots() {
         val reducer = SnapshotReducer()
         assertNotNull(reducer.accept(wire()))
