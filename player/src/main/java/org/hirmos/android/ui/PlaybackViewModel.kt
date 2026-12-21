@@ -9,6 +9,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,6 +33,9 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
     private var controller: MediaController? = null
     private var connection: ListenableFuture<MediaController>? = null
     private var cleared = false
+    private var reconnectWhenBound = false
+    private val commandFailure = MutableStateFlow<String?>(null)
+    val commandMessage = commandFailure.asStateFlow()
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) { refresh() }
     }
@@ -57,8 +61,17 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         connection = future
         future.addListener({
             if (!cleared && connection === future) {
-                try { controller = future.get().also { it.addListener(listener) }; refresh() }
-                catch (_: Exception) { mutableState.value = PlaybackUiState(status = "No pudimos abrir el reproductor.") }
+                try {
+                    controller = future.get().also { it.addListener(listener) }
+                    refresh()
+                    if (reconnectWhenBound) {
+                        reconnectWhenBound = false
+                        command(PlaybackService.CONNECT_ONLINE)
+                    }
+                } catch (_: Exception) {
+                    reconnectWhenBound = false
+                    mutableState.value = PlaybackUiState(status = "No pudimos abrir el reproductor.")
+                }
             }
         }, context.mainExecutor)
     }
@@ -119,12 +132,31 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         }
     }
     private fun command(name: String, args: Bundle = Bundle.EMPTY) {
-        controller?.sendCustomCommand(SessionCommand(name, Bundle.EMPTY), args)
+        val target = controller
+        if (target == null || !target.isConnected) {
+            controller = null
+            mutableState.value = PlaybackUiState(status = "Reproductor desconectado")
+            // Rebind the control channel only. A late connection must never replay an action.
+            reconnectWhenBound = name == PlaybackService.CONNECT_ONLINE
+            if (reconnectWhenBound) connect()
+            return
+        }
+        commandFailure.value = null
+        fun rejected() {
+            if (!cleared && controller === target && online.value.message == null)
+                commandFailure.value = "El reproductor no recibió la orden. Inténtalo de nuevo."
+        }
+        val future = try { target.sendCustomCommand(SessionCommand(name, Bundle.EMPTY), args) }
+            catch (_: RuntimeException) { rejected(); return }
+        future.addListener({
+            if (runCatching { future.get().resultCode }.getOrNull() != SessionResult.RESULT_SUCCESS) rejected()
+        }, getApplication<Application>().mainExecutor)
     }
     fun connectOnline() = command(PlaybackService.CONNECT_ONLINE)
     fun localSamples() = command(PlaybackService.LOCAL_SAMPLES)
-    fun onlineAlbum(id: String, index: Int = 0) = command(PlaybackService.SELECT_ALBUM,
-        Bundle().apply { putString("albumId", id); putInt("index", index) })
+    fun onlineSingle(id: String) = command(PlaybackService.SELECT_TRACK, Bundle().apply { putString("trackId", id) })
+    fun onlineAlbum(id: String, trackId: String? = null) = command(PlaybackService.SELECT_ALBUM,
+        Bundle().apply { putString("albumId", id); trackId?.let { putString("trackId", it) } })
     fun onlineControl(action: String, position: Long? = null) = command(PlaybackService.ONLINE_CONTROL,
         Bundle().apply { putString("action", action); position?.let { putLong("position", it) } })
     fun claimOnline() = command(PlaybackService.ONLINE_CLAIM)

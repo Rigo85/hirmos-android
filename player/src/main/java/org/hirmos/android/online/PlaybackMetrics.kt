@@ -68,6 +68,10 @@ class PlaybackMetrics(private val now: () -> Long) {
 
     @Synchronized internal fun stream(): Stream = Stream(++nextNumber)
 
+    internal enum class Claim { REQUEST, ACCEPTED, DUPLICATE, CONFLICT, UNAVAILABLE, FAILED }
+    internal fun claim(step: Claim) = record("event=claim state=${step.name.lowercase()}")
+    internal fun connection(step: SocketStatus) = record("event=connection state=${step.name.lowercase()}")
+
     internal fun resources(cpuMs: Long, pssKiB: Long, received: Long, charge: Int, charging: Boolean, screen: Boolean) {
         record("event=resources cpuMs=$cpuMs pssKiB=$pssKiB rxBytes=$received " +
             "chargeUah=${charge.takeIf { it >= 0 } ?: -1} charging=$charging interactive=$screen")

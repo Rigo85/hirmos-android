@@ -64,7 +64,9 @@ class OnlineCoordinator(
         scope.launch { accept(wire, connection) }
     }
     val snapshot get() = current
-    val active get() = !stopped
+    val active get() = !stopped && !blocked
+    val connected get() = active && transport.status.value == SocketStatus.CONNECTED &&
+        current != null && synchronizedConnection == transport.connectionId
     private fun discardPrediction() {
         prediction = null
         preparing?.cancel()
@@ -112,10 +114,26 @@ class OnlineCoordinator(
     init {
         audio.clear()
         projection.mutable.value = OnlinePlaybackState(active = true)
-        scope.launch { transport.status.collect { update(connected = it == SocketStatus.CONNECTED) } }
+        scope.launch {
+            transport.status.collect { status ->
+                metrics?.connection(status)
+                update()
+            }
+        }
         scope.launch { while (isActive) { delay(1000); tick() } }
     }
 
+    fun selectTrack(id: String) {
+        require(id.length in 1..2048)
+        if (work?.isActive == true) {
+            update(message = "El reproductor sigue ocupado. Vuelve a elegir la canción.")
+            return
+        }
+        pendingAlbum = null
+        cancelPendingEnd()
+        discardPrediction()
+        execute(userIntent = true) { PlaybackCommand.create("select", it) { put("trackRef", id) } }
+    }
     fun selectAlbum(album: RemoteAlbum, index: Int = 0, replacement: Long? = null) {
         if (work?.isActive == true || album.tracks.isEmpty() || album.tracks.size > 5000 || index !in album.tracks.indices) return
         cancelPendingEnd()
@@ -133,7 +151,15 @@ class OnlineCoordinator(
     fun confirmReplace() { pendingAlbum?.let { (album, index) ->
         projection.state.value.replaceQueueRevision?.let { selectAlbum(album, index, it) }
     } }
-    fun claim() { execute(userIntent = true) { PlaybackCommand.create("claim", it) } }
+    fun claim() {
+        if (!connected) {
+            metrics?.claim(PlaybackMetrics.Claim.UNAVAILABLE)
+            if (!stopped) update(connected = false, message = "Vuelve a conectar antes de tomar el control.")
+            return
+        }
+        if (owns() || work?.isActive == true) return
+        execute(userIntent = true) { PlaybackCommand.create("claim", it) }
+    }
     fun control(action: String, position: Long? = null) {
         require(action in setOf("play", "pause", "next", "previous", "seek", "retry"))
         if (action != "next") discardPrediction()
@@ -245,7 +271,7 @@ class OnlineCoordinator(
         build: (PlaybackSnapshot) -> PlaybackCommand) {
         if (stopped || blocked || work?.isActive == true) { if (transition) guard.release(); return }
         val before = current
-        if (before == null || transport.status.value != SocketStatus.CONNECTED) {
+        if (before == null || !connected) {
             update(message = "Esperando conexión con el servidor."); if (transition) guard.release(); return
         }
         if (expected != null && before.anchor != expected) { if (transition) guard.release(); return }
@@ -257,15 +283,25 @@ class OnlineCoordinator(
                     var basis: PlaybackSnapshot = before
                     for (logicalAttempt in 0..1) {
                         val command = build(basis)
+                        if (command.event == "playback:claim") metrics?.claim(PlaybackMetrics.Claim.REQUEST)
                         if (transition) {
                             metrics?.requesting()
                             Log.d("HirmosOnline", "advance=request")
                         }
                         val reply = transport.deliver(command)
                         if (transition) Log.d("HirmosOnline", "advance=" + if (reply == null) "unconfirmed" else "reply")
-                        if (reply == null) { update(message = "No pudimos confirmar la orden. Conservamos el estado del servidor."); return@withTimeout }
+                        if (reply == null) {
+                            if (command.event == "playback:claim") metrics?.claim(PlaybackMetrics.Claim.FAILED)
+                            update(message = "No pudimos confirmar la orden. Conservamos el estado del servidor.")
+                            return@withTimeout
+                        }
                         val status = reply.getString("status")
                         require(status in setOf("accepted", "duplicate", "conflict"))
+                        if (command.event == "playback:claim") metrics?.claim(when (status) {
+                            "accepted" -> PlaybackMetrics.Claim.ACCEPTED
+                            "duplicate" -> PlaybackMetrics.Claim.DUPLICATE
+                            else -> PlaybackMetrics.Claim.CONFLICT
+                        })
                         val acknowledged = reply.getJSONObject("snapshot")
                         val next = accept(acknowledged) ?: return@withTimeout
                         if (status != "conflict") {
@@ -410,7 +446,7 @@ class OnlineCoordinator(
         if (!owns(state)) {
             discardPrediction()
             if (loaded != null) { permitEpoch = null; loading?.cancel(); loaded = null; guard.release(); audio.clear()
-                update(message = "El control local terminó. Pulsa Reproducir aquí para continuar.") }
+                update(message = "El control local terminó. Puedes volver a tomarlo aquí.") }
             return
         }
         val now = clock.monotonic()
@@ -433,19 +469,22 @@ class OnlineCoordinator(
         }
         update()
     }
-    private fun update(busy: Boolean = projection.state.value.busy, connected: Boolean = projection.state.value.connected,
+    private fun update(busy: Boolean = projection.state.value.busy, connected: Boolean = this.connected,
         message: String? = projection.state.value.message, reporting: Boolean = busy && projection.state.value.reporting) {
+        if (stopped) return
         projection.mutable.value = projection.state.value.copy(active = !stopped, busy = busy, connected = connected, reporting = reporting,
             snapshot = current, ownsAudio = owns(), playing = owns() && audio.playing,
             positionMs = if (owns()) audio.position else current?.position ?: 0, message = message)
         changed()
     }
     private fun terminal(message: String) {
-        if (stopped) return
+        if (stopped || blocked) return
+        blocked = true
         discardPrediction()
         cancelPendingEnd()
-        blocked = true; permitEpoch = null; pendingPause = false; pendingControl = null; work?.cancel(); loading?.cancel(); loaded = null; guard.release(); audio.clear()
-        transport.close(); update(message = message, busy = false, connected = false)
+        permitEpoch = null; pendingPause = false; pendingControl = null; work?.cancel(); loading?.cancel(); loaded = null; guard.release(); audio.clear()
+        releaseTransport()
+        update(message = message, busy = false, connected = false)
         Log.w("HirmosOnline", "provider=hirmos outcome=terminal")
     }
     suspend fun detach() {
@@ -464,7 +503,20 @@ class OnlineCoordinator(
     }
     fun close() {
         if (stopped) return
-        stopped = true; permitEpoch = null; scope.cancel(); transport.close(); guard.release(); audio.close()
-        projection.mutable.value = OnlinePlaybackState(); changed()
+        stopped = true; permitEpoch = null
+        // Disconnect the UI before any cleanup can fail or call back into the player.
+        projection.mutable.value = OnlinePlaybackState()
+        scope.cancel()
+        try {
+            guard.release()
+            audio.close()
+        } finally {
+            releaseTransport()
+            changed()
+        }
+    }
+    private fun releaseTransport() {
+        try { transport.close() }
+        catch (_: RuntimeException) { Log.w("HirmosOnline", "provider=hirmos outcome=close_failed") }
     }
 }

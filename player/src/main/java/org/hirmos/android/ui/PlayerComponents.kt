@@ -193,4 +193,4 @@ internal fun SeekControl(state: PlaybackUiState, seek: (Long) -> Unit) {
 
 private fun currentTitle(state: PlaybackUiState) = if (state.loaded)
     LabCatalog.titles.getOrElse(state.index) { "Elige una canción" } else "Preparando reproductor…"
-private fun time(ms: Long): String = "%d:%02d".format(ms / 60_000, (ms / 1000) % 60)
+internal fun time(ms: Long): String = "%d:%02d".format(ms / 60_000, (ms / 1000) % 60)

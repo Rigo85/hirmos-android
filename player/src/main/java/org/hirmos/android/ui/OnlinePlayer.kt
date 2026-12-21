@@ -13,22 +13,37 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.util.UnstableApi
+import org.hirmos.android.network.OnlineRepository
+import org.hirmos.android.network.RemoteTrack
 import org.hirmos.android.online.OnlinePlaybackState
 
 @UnstableApi
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel) {
+internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, repository: OnlineRepository) {
     var expanded by remember { mutableStateOf(false) }
     var dismissedReplacement by remember { mutableStateOf<Long?>(null) }
     val snapshot = state.snapshot
     val selected = snapshot?.track != null
     val wantsPlay = snapshot?.status == "playing" && state.ownsAudio
     val canAct = state.connected && !state.controlsBusy
+    val remote = selected && !state.ownsAudio
+    val takeHere = if (snapshot?.status == "playing") "Reproducir aquí" else "Tomar control aquí"
+    val previewId = snapshot?.track?.takeIf { remote && state.track == null && state.connected }
+    // Read metadata only. Previewing the remote selection must not preload audio or acquire a lease.
+    val preview by key(previewId) {
+        produceState<RemoteTrack?>(null) {
+            if (previewId != null) value = repository.previewTrack(previewId)
+        }
+    }
+    val track = state.track ?: preview
+    val atEnd = snapshot != null && selected && snapshot.index == snapshot.queue.lastIndex && snapshot.repeat == "off"
     val status = when {
         !state.connected -> "Sin conexión al control online"
         !selected -> "Elige una canción"
-        !state.ownsAudio -> "Control remoto · audio en otro dispositivo o en espera"
+        remote && state.controlsBusy -> "Esperando al servidor…"
+        remote && snapshot.status == "paused" -> "Control remoto · en pausa"
+        remote -> "Control remoto"
         state.playing -> "Reproduciendo aquí"
         snapshot.phase in setOf("error", "blocked") -> "Audio detenido"
         wantsPlay -> "Preparando audio…"
@@ -40,19 +55,21 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel) 
             HorizontalDivider(color = Line)
             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).clickable { expanded = true }.padding(end = 8.dp)) {
-                    Text(state.track?.title ?: if (selected) "Tu reproducción online" else "Elige una canción",
+                    Text(track?.title ?: if (selected) "Tu reproducción online" else "Elige una canción",
                         fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(if (state.connected && selected && !state.ownsAudio) "Control remoto" else status,
+                    Text(status + if (atEnd && remote && state.connected) " · Fin de la cola" else "",
                         color = Muted, fontSize = 11.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 IconButton(onClick = { expanded = true }) { Icon(QueueIcon, "Abrir reproducción online") }
                 PlayButton(PlaybackUiState(loaded = selected && state.ownsAudio && (canAct || wantsPlay), wantsPlayback = wantsPlay),
                     toggle, Modifier.size(48.dp))
             }
-            if (state.message != null || !state.connected || (selected && !state.ownsAudio))
-                TextButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (!state.connected) "Revisar conexión" else if (!state.ownsAudio) "Reproducir aquí" else "Revisar aviso")
-                }
+            state.message?.let { Text(it, color = Muted, fontSize = 13.sp, lineHeight = 18.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
+            if (!state.connected) TextButton(onClick = model::connectOnline, modifier = Modifier.fillMaxWidth()) {
+                Text("Reconectar")
+            } else if (remote) TextButton(onClick = model::claimOnline, enabled = canAct,
+                modifier = Modifier.fillMaxWidth()) { Text(takeHere) }
         }
     }
     if (expanded) ModalBottomSheet(onDismissRequest = { expanded = false }, containerColor = SurfaceColor,
@@ -61,15 +78,15 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel) 
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Eyebrow("REPRODUCCIÓN ONLINE")
-            Text(state.track?.title ?: "Tu cola en Hirmos", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            state.track?.let { Text(it.artist, color = Muted) }
+            Text(track?.title ?: "Tu cola en Hirmos", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            track?.let { Text(it.artist, color = Muted) }
             Text(status, color = Amber, fontSize = 13.sp)
             state.message?.let { Text(it, fontSize = 14.sp) }
-            if (!state.connected) Button(onClick = model::connectOnline, enabled = !state.busy) { Text("Reconectar") }
-            else if (selected && !state.ownsAudio) Button(onClick = model::claimOnline, enabled = canAct) { Text("Reproducir aquí") }
+            if (!state.connected) Button(onClick = model::connectOnline) { Text("Reconectar") }
+            else if (remote) Button(onClick = model::claimOnline, enabled = canAct) { Text(takeHere) }
             if (snapshot != null && selected) {
-                key(snapshot.anchor) { SeekControl(PlaybackUiState(positionMs = state.positionMs,
-                    durationMs = state.track?.durationMs ?: 0, canSeek = canAct && state.ownsAudio && state.track != null),
+                if (track != null) key(snapshot.anchor) { SeekControl(PlaybackUiState(positionMs = state.positionMs,
+                    durationMs = track.durationMs, canSeek = canAct && state.ownsAudio && state.track != null),
                     { model.onlineControl("seek", it) }) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { model.onlineControl("previous") }, enabled = canAct) { Icon(PreviousIcon, "Anterior") }
@@ -82,7 +99,8 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel) 
                     Text(when (snapshot.repeat) { "one" -> "Repetir pista · 1"; "all" -> "Repetir cola"; else -> "Repetición desactivada" })
                 }
                 if (snapshot.phase in setOf("error", "blocked")) OutlinedButton(onClick = { model.onlineControl("retry") }, enabled = canAct) { Text("Reintentar pista") }
-                Text("${snapshot.index + 1} de ${snapshot.queue.size} canciones", color = Muted, fontSize = 12.sp)
+                Text("${snapshot.index + 1} de ${snapshot.queue.size} canciones" + if (atEnd) " · Fin de la cola" else "",
+                    color = Muted, fontSize = 12.sp)
             }
             TextButton(onClick = { expanded = false }, modifier = Modifier.fillMaxWidth()) { Text("Cerrar reproductor ampliado") }
         }

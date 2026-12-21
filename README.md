@@ -9,21 +9,30 @@ seek, repetición, gestión de foco/auriculares y un checkpoint local en Room.
 Cerrar una pantalla no detiene audio en curso. Recuperar un proceso vuelve al
 último punto guardado **en pausa**: no persiste una orden de reproducción automática.
 
-Desde **Más opciones → Conectar a Hirmos** permite iniciar/renovar/cerrar acceso
-y reproducir álbumes y sus canciones con la API existente. El modo online usa
-el protocolo6: cola y permiso de reproducción del servidor, comandos con UUID
-estable ante reintentos y controles Android coordinados. Cambiar de pantalla
-no dirige ni detiene la reproducción. Tras reiniciar el proceso, el audio online
-requiere una acción explícita para recuperar el control.
-Las dos muestras locales siguen disponibles en el laboratorio. No hay descargas
-nativas todavía; no es un reemplazo funcional de la PWA.
+Abre **Más opciones → Conectar a Hirmos** para iniciar sesión. En **Tu biblioteca**
+puedes buscar canciones, álbumes o artistas. Toca el título de una canción para
+verla en su álbum o pulsa ▶ en el resultado para reproducir desde esa pista
+y continuar con las siguientes. Si la canción carece de álbum se selecciona
+individualmente. La búsqueda consulta el catálogo del servidor.
+
+Si la música está en otro dispositivo, la barra inferior muestra la pista y
+quién tiene el control. En pausa, **Tomar control aquí** conserva la posición.
+Pulsa ▶ cuando quieras seguir escuchando. Durante la reproducción,
+**Reproducir aquí** transfiere el audio en un toque. Tras recuperar el proceso
+se requiere una acción explícita. Si se pierde la conexión, **Reconectar**
+recupera la cola del servidor sin iniciar audio por su cuenta.
+
+El modo online usa el protocolo 6. El servidor gestiona la cola y el permiso
+de reproducción. Los comandos conservan su UUID al reintentarse.
+Las dos muestras locales siguen disponibles en el laboratorio. Las descargas
+nativas y la paridad con la PWA están pendientes.
 El proyecto, recursos y pruebas Android viven aquí, con un único módulo `player`.
 El código web y el servidor conservan su propio flujo de compilación.
 
 El acceso usa OkHttp, HTTPS y el mismo contrato de cookies que el servidor.
 No sigue redirecciones autenticadas ni reintenta login automáticamente. Las
 lecturas recuperables tienen un reintento y presupuesto total; una caída de red
-conserva el acceso guardado, un401 pide renovación para la misma cuenta.
+conserva el acceso guardado. Un 401 pide renovación para la misma cuenta.
 La contraseña no se persiste. El token se guarda en un archivo atómico cifrado
 con Android Keystore, fuera de backups; no requiere biometría por petición.
 Cerrar acceso detiene el audio online de este dispositivo. Conserva el checkpoint

@@ -114,7 +114,7 @@ class AuthenticatedMediaSource(context: Context, private val allowLabHttp: Boole
                 return maxOf(requested, 250L * (1L shl (info.errorCount - 1).coerceIn(0, 3)) + kotlin.random.Random.nextLong(250))
             }
         })
-    fun close() { requests.clear(); client.dispatcher.cancelAll(); client.connectionPool.evictAll() }
+    fun close() { requests.clear(); client.retireConnections() }
 }
 
 @UnstableApi

@@ -10,6 +10,7 @@ import mockwebserver3.MockWebServer
 import org.hirmos.android.data.*
 import org.hirmos.android.network.*
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -27,6 +28,10 @@ class OnlineAccessTest {
         assertEquals(18000L, OnlineJson.album(fixture.getJSONObject("album")).tracks.single().durationMs)
         val page = JSONObject().put("albums", org.json.JSONArray().put(fixture.getJSONObject("album"))).put("nextCursor", JSONObject.NULL)
         assertEquals(1, OnlineJson.albums(page).albums.size)
+        val search = OnlineJson.search(page.put("tracks", fixture.getJSONObject("album").getJSONArray("tracks"))
+            .put("artists", JSONArray().put(fixture.getJSONObject("artist"))))
+        assertEquals(search.albums.single().id, search.tracks.single().albumId)
+        assertEquals("artist-reference", search.artists.single().id)
     }
     private val account = Account("11111111-1111-4111-8111-111111111111", "listener@example.test", "Prueba", "user")
     private fun info() = SessionInfo(account, System.currentTimeMillis() + 86_400_000)
@@ -99,6 +104,37 @@ class OnlineAccessTest {
             assertEquals(2, server.requestCount)
         } }
     }
+    @Test fun searchEscapesQueryAndKeepsTheAlbumReference() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val http = HirmosHttp(true)
+            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val access = AccessRecord(origin.origin, info(), "hirmos_session=${"b".repeat(43)}; Path=/; HttpOnly; Max-Age=86400")
+            val term = "Señal & +? /テスト"
+            val result = JSONObject().put("artists", JSONArray()).put("albums", JSONArray())
+                .put("tracks", JSONArray().put(JSONObject().put("title", term).put("id", "t")
+                    .put("albumId", "record").put("artist", "Test").put("durationMs", 1234)))
+                .put("nextCursor", "next")
+            server.enqueue(reply(200, result.toString()).build())
+            val page = http.search(access, term, null)
+            val first = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("GET", first.method)
+            assertEquals("/api/music/search", first.url.encodedPath)
+            assertEquals(term, first.url.queryParameter("q"))
+            assertNotNull(first.headers["Cookie"])
+            assertEquals("record", page.tracks.single().albumId)
+            server.enqueue(reply(200, result.put("nextCursor", JSONObject.NULL).toString()).build())
+            val more = http.search(access, term, page.nextCursor)
+            assertEquals("next", server.takeRequest(2, TimeUnit.SECONDS)!!.url.queryParameter("cursor"))
+            assertEquals(1, page.append(more).tracks.size)
+            server.enqueue(reply(200).build())
+            assertEquals(OnlineFailure.Kind.RESPONSE, failure { http.search(access, term, null) }.kind)
+            server.enqueue(reply(200, result.toString()).build())
+            assertEquals("t", http.artistTracks(access, "abc", null).tracks.single().id)
+            server.takeRequest(2, TimeUnit.SECONDS)
+            assertEquals("/api/library/artists/abc/tracks", server.takeRequest(2, TimeUnit.SECONDS)!!.url.encodedPath)
+        }
+    }
     @Test fun rejectsUnsafeCookie() = runBlocking {
         MockWebServer().use { server ->
             server.start()
@@ -136,6 +172,50 @@ class OnlineAccessTest {
             withContext(Dispatchers.Main) { repository.retrySession() }
             await(repository) { it.phase == AccessPhase.LOGIN }
             assertNull(store.value!!.cookie); assertEquals(account.id, repository.state.value.account!!.id)
+        } finally { scope.cancel() }
+    }
+    @Test fun albumSelectionMatchesByIdEvenAfterReorderingAndNeverGuesses() {
+        val a = RemoteTrack("a", "Same", "Test", 1000)
+        val b = a.copy(id = "b")
+        val album = RemoteAlbum("record", "Test", "Test", 2, null, listOf(a, b))
+        assertEquals(1, album.startIndex("b"))
+        assertEquals(0, album.copy(tracks = listOf(b, a)).startIndex("b"))
+        assertNull(album.copy(tracks = listOf(a)).startIndex("b"))
+        assertNull(album.copy(tracks = listOf(b, b)).startIndex("b"))
+        assertNull(album.startIndex(null, 2))
+    }
+    @Test fun searchNavigationAndLateLogoutProtectTheAccount() = runBlocking {
+        val gateway = FakeGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            withContext(Dispatchers.Main) { repository.search("  Album  ") }
+            val found = await(repository) { it.results != null }.results!!
+            assertEquals("Album", found.term)
+            withContext(Dispatchers.Main) { repository.openArtist(found.page.artists.single()) }
+            await(repository) { it.artistResults != null }
+            withContext(Dispatchers.Main) { repository.openAlbum("album", "chosen") }
+            assertEquals("chosen", await(repository) { it.album != null }.focusTrackId)
+            withContext(Dispatchers.Main) { repository.closeAlbum(); repository.closeResults() }
+            assertEquals(found, repository.state.value.results)
+            assertNull(repository.state.value.artistResults)
+            withContext(Dispatchers.Main) { repository.openAlbum("album", "gone") }
+            assertNull(await(repository) { it.message != null }.album)
+            gateway.fail = OnlineFailure(OnlineFailure.Kind.UNAVAILABLE)
+            withContext(Dispatchers.Main) { repository.search("other") }
+            assertEquals(found, await(repository) { it.message != null }.results)
+            gateway.fail = null
+            gateway.gate = CompletableDeferred()
+            withContext(Dispatchers.Main) { repository.search("later") }
+            gateway.started.await()
+            withContext(Dispatchers.Main) { repository.logout(true) }
+            gateway.gate!!.complete(Unit)
+            val loggedOut = await(repository) { it.phase == AccessPhase.LOGIN }
+            assertNull(loggedOut.results)
+            assertNull(loggedOut.artistResults)
+            assertNull(repository.previewTrack("chosen"))
         } finally { scope.cancel() }
     }
     @Test fun logoutFencesLateLogin() = runBlocking {
@@ -205,6 +285,15 @@ class OnlineAccessTest {
         override suspend fun session(access: AccessRecord): SessionInfo { sessionCalls++; fail?.let { throw it }; return info() }
         override suspend fun logout(access: AccessRecord) {}
         override suspend fun albums(access: AccessRecord, cursor: String?) = AlbumPage(emptyList(), null)
-        override suspend fun album(access: AccessRecord, id: String) = RemoteAlbum(id, "Test", "Test", 0, null)
+        override suspend fun album(access: AccessRecord, id: String) =
+            RemoteAlbum(id, "Test", "Test", 1, null, listOf(track(access, "chosen")))
+        override suspend fun track(access: AccessRecord, id: String) = RemoteTrack(id, "Test", "Test", 1000, "Test", "album")
+        override suspend fun search(access: AccessRecord, term: String, cursor: String?): SearchPage {
+            fail?.let { throw it }
+            gate?.let { started.complete(Unit); it.await() }
+            return SearchPage(listOf(ArtistCard("artist", "Test", 1)), emptyList(), listOf(track(access, "chosen")), null)
+        }
+        override suspend fun artistTracks(access: AccessRecord, id: String, cursor: String?) =
+            SearchPage(emptyList(), emptyList(), listOf(track(access, "chosen")), null)
     }
 }

@@ -190,39 +190,87 @@ class PlaybackService : MediaSessionService() {
                         CONNECT_ONLINE -> {
                             if (!onlineRequested) { saveCheckpoint(); modeStore.save(true); onlineRequested = true }
                             app.onlinePlayback.mutable.value = app.onlinePlayback.state.value.copy(active = true)
-                            app.online.authenticatedAccess.value?.let { if (coordinator == null || !app.onlinePlayback.state.value.connected) connectOnline(it) }
+                            app.online.authenticatedAccess.value?.let {
+                                if (coordinator?.connected != true && connecting?.isActive != true) connectOnline(it)
+                            }
                             facade.refresh()
                         }
                         LOCAL_SAMPLES -> {
-                            connecting?.cancelAndJoin(); albumRequest?.cancelAndJoin(); coordinator?.detach(); coordinator = null
+                            connecting?.cancelAndJoin(); albumRequest?.cancelAndJoin()
+                            val old = coordinator
+                            try { old?.detach() } finally {
+                                old?.close()
+                                if (coordinator === old) coordinator = null
+                            }
                             modeStore.save(false); onlineRequested = false; installedAccess = null; metrics = null
                             val checkpoint = withContext(Dispatchers.IO) { checkpoints.load().get() }
                             restoreLocal(checkpoint); app.onlinePlayback.mutable.value = OnlinePlaybackState(); facade.refresh()
                         }
+                        SELECT_TRACK -> {
+                            val id = requireNotNull(args.getString("trackId"))
+                            albumRequest?.cancel()
+                            val target = coordinator
+                            if (target?.connected == true && onlineRequested && app.online.authenticatedAccess.value != null)
+                                target.selectTrack(id)
+                            else showOnlineMessage("Reconecta el reproductor antes de elegir una canción.")
+                        }
                         SELECT_ALBUM -> {
                             val access = app.online.authenticatedAccess.value ?: error("No authenticated access")
                             val id = requireNotNull(args.getString("albumId")).also { require(it.length in 1..2048) }
+                            val trackId = args.getString("trackId")?.also { require(it.length in 1..2048) }
                             val index = args.getInt("index", 0)
+                            val target = coordinator
                             albumRequest?.cancel()
                             albumRequest = serviceScope.launch {
                                 try {
                                     val album = HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).album(access, id)
                                     withTimeout(12_000) { while (app.onlinePlayback.state.value.busy) delay(20) }
                                     ensureActive()
-                                    if (installedAccess?.cookie == access.cookie && onlineRequested) coordinator?.selectAlbum(album, index)
+                                    if (installedAccess?.cookie != access.cookie || installedAccess?.server != access.server || !onlineRequested || coordinator !== target) return@launch
+                                    // The library may have changed between opening the album and pressing play.
+                                    val start = album.startIndex(trackId, index)
+                                    when {
+                                        target?.connected != true -> showOnlineMessage("Reconecta el reproductor antes de elegir una canción.")
+                                        start == null -> showOnlineMessage("El álbum cambió. Vuelve a abrirlo para elegir la canción.")
+                                        else -> target.selectAlbum(album, start)
+                                    }
+                                } catch (_: TimeoutCancellationException) {
+                                    showOnlineMessage("El reproductor sigue ocupado. Vuelve a elegir la canción.")
                                 } catch (e: CancellationException) { throw e }
                                 catch (_: Exception) { showOnlineMessage("No pudimos preparar el álbum. Intenta nuevamente.") }
                             }
                         }
                         ONLINE_CONTROL -> coordinator?.control(requireNotNull(args.getString("action")),
                             if (args.containsKey("position")) args.getLong("position") else null)
-                        ONLINE_CLAIM -> coordinator?.claim()
+                        ONLINE_CLAIM -> {
+                            val target = coordinator
+                            if (target?.connected != true) {
+                                metrics?.claim(PlaybackMetrics.Claim.UNAVAILABLE)
+                                connectionUnavailable("Vuelve a conectar antes de tomar el control.")
+                                future.set(SessionResult(SessionError.ERROR_UNKNOWN))
+                                return@launch
+                            }
+                            target.claim()
+                        }
                         ONLINE_REPEAT -> coordinator?.repeat(requireNotNull(args.getString("mode")))
                         CONFIRM_REPLACE -> coordinator?.confirmReplace()
                     }
                     future.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                } catch (_: TimeoutCancellationException) {
+                    showOnlineMessage("El reproductor tardó en iniciar. Vuelve a intentarlo.")
+                    future.set(SessionResult(SessionError.ERROR_UNKNOWN))
                 } catch (e: CancellationException) { future.cancel(false); throw e }
-                catch (_: Exception) { showOnlineMessage("No pudimos completar esta operación."); future.set(SessionResult(SessionError.ERROR_UNKNOWN)) }
+                catch (failure: Exception) {
+                    // Never log arguments or exception text. The message may contain private endpoint information.
+                    val action = customCommand.customAction
+                    val category = if (failure is android.os.NetworkOnMainThreadException) "thread" else "service"
+                    Log.w(TAG, "command=${action.substringAfterLast('.')} outcome=$category")
+                    if (action == ONLINE_CLAIM) metrics?.claim(PlaybackMetrics.Claim.FAILED)
+                    if (coordinator?.connected != true) connectionUnavailable("Se perdió la conexión con el reproductor. Vuelve a conectar.")
+                    else showOnlineMessage(if (action == ONLINE_CLAIM) "No pudimos tomar el control. Inténtalo de nuevo."
+                        else "No pudimos completar esta operación.")
+                    future.set(SessionResult(SessionError.ERROR_UNKNOWN))
+                }
             }
             return future
         }
@@ -310,16 +358,21 @@ class PlaybackService : MediaSessionService() {
             catch (_: Exception) { showOnlineMessage("No pudimos conectar el reproductor online.") }
         }
     }
+    private fun connectionUnavailable(message: String) {
+        app.onlinePlayback.mutable.value = app.onlinePlayback.state.value.copy(active = onlineRequested,
+            connected = false, busy = false, reporting = false, message = message)
+    }
     private fun showOnlineMessage(message: String) { app.onlinePlayback.mutable.value = app.onlinePlayback.state.value.copy(message = message) }
     companion object {
         private const val TAG = "HirmosPlayback"
         const val CONNECT_ONLINE = "hirmos.online.connect"
         const val LOCAL_SAMPLES = "hirmos.online.samples"
         const val SELECT_ALBUM = "hirmos.online.album"
+        const val SELECT_TRACK = "hirmos.online.track"
         const val ONLINE_CONTROL = "hirmos.online.control"
         const val ONLINE_CLAIM = "hirmos.online.claim"
         const val ONLINE_REPEAT = "hirmos.online.repeat"
         const val CONFIRM_REPLACE = "hirmos.online.replace"
-        val ONLINE_COMMANDS = listOf(CONNECT_ONLINE, LOCAL_SAMPLES, SELECT_ALBUM, ONLINE_CONTROL, ONLINE_CLAIM, ONLINE_REPEAT, CONFIRM_REPLACE)
+        val ONLINE_COMMANDS = listOf(CONNECT_ONLINE, LOCAL_SAMPLES, SELECT_ALBUM, SELECT_TRACK, ONLINE_CONTROL, ONLINE_CLAIM, ONLINE_REPEAT, CONFIRM_REPLACE)
     }
 }

@@ -21,6 +21,9 @@ interface OnlineGateway {
     suspend fun logout(access: AccessRecord)
     suspend fun albums(access: AccessRecord, cursor: String?): AlbumPage
     suspend fun album(access: AccessRecord, id: String): RemoteAlbum
+    suspend fun track(access: AccessRecord, id: String): RemoteTrack
+    suspend fun search(access: AccessRecord, term: String, cursor: String?): SearchPage
+    suspend fun artistTracks(access: AccessRecord, id: String, cursor: String?): SearchPage
 }
 
 /** Credentials are immutable request inputs, not a process-wide cookie jar. */
@@ -61,11 +64,21 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
     }
     override suspend fun album(access: AccessRecord, id: String): RemoteAlbum = parse {
         OnlineJson.album(JSONObject(request(address(access), "album", "GET", listOf("api", "library", "albums", id), access).text))
+            .also { require(it.id == id) }
     }
-    suspend fun track(access: AccessRecord, id: String): RemoteTrack = parse {
+    override suspend fun search(access: AccessRecord, term: String, cursor: String?): SearchPage = parse {
+        require(term.length in 1..200)
+        OnlineJson.search(JSONObject(request(address(access), "search", "GET", listOf("api", "music", "search"), access,
+            query = buildMap { put("q", term); if (cursor != null) put("cursor", cursor) }).text))
+    }
+    override suspend fun artistTracks(access: AccessRecord, id: String, cursor: String?): SearchPage = parse {
+        OnlineJson.search(JSONObject(request(address(access), "artist_tracks", "GET",
+            listOf("api", "library", "artists", id, "tracks"), access,
+            query = buildMap { put("limit", "40"); if (cursor != null) put("cursor", cursor) }).text), artistTracks = true)
+    }
+    override suspend fun track(access: AccessRecord, id: String): RemoteTrack = parse {
         val json = JSONObject(request(address(access), "track", "GET", listOf("api", "music", "tracks", id), access).text)
-        RemoteTrack(json.getString("id"), json.getString("title"), json.getString("artist"),
-            json.getLong("durationMs").also { require(it in 0..86_400_000) }, json.optString("album"))
+        OnlineJson.track(json).also { require(it.id == id) }
     }
     private fun address(access: AccessRecord) = ServerAddress.parse(access.server, allowLabHttp)
     private data class Result(val text: String, val cookies: List<Cookie>)

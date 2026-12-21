@@ -8,6 +8,13 @@
     },
     "expiresAt": "2030-01-01T00:00:00.000Z"
   },
+  "artist": {
+    "id": "artist-reference",
+    "name": "Artista de prueba",
+    "albumCount": 1,
+    "favorite": false,
+    "coverUrl": null
+  },
   "album": {
     "id": "album-reference",
     "name": "Álbum de prueba",

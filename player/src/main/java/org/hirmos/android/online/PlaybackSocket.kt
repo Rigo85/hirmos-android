@@ -167,7 +167,19 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
         if (closed) return
         closed = true; budget?.cancel(); mutable.value = SocketStatus.CLOSED
         socket.off(); socket.disconnect()
-        client.dispatcher.cancelAll(); client.connectionPool.evictAll()
+        client.retireConnections()
     }
     private fun log(outcome: String) { Log.i("HirmosSocket", "provider=hirmos outcome=$outcome") }
+}
+
+/** A TLS close may write to the network. Never do it on Media3's application thread. */
+internal fun OkHttpClient.retireConnections() {
+    dispatcher.executorService.execute {
+        try {
+            dispatcher.cancelAll()
+            connectionPool.evictAll()
+        } catch (_: RuntimeException) {
+            Log.w("HirmosOnline", "provider=hirmos outcome=retire_failed")
+        }
+    }
 }
