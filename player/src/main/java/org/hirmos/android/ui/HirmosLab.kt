@@ -123,7 +123,7 @@ fun HirmosLab(model: PlaybackViewModel, closeView: () -> Unit, connectOnline: ()
         if (about) {
             AlertDialog(onDismissRequest = { about = false }, containerColor = SurfaceColor,
                 title = { Text("Acerca de esta prueba") },
-                text = { Text("Estas dos muestras se reproducen desde Android. Puedes cerrar la vista o apagar la pantalla y seguir escuchando.\n\nDesde Conectar a Hirmos puedes probar el acceso y consultar la biblioteca. La reproducción online se integrará en el siguiente corte. Tras detener el proceso, recupera el último punto guardado en pausa.") },
+                text = { Text("Puedes escuchar las dos muestras con la pantalla apagada.\n\nPara reproducir tu música, abre Más opciones y elige Conectar a Hirmos. Inicia sesión, abre un álbum y toca Reproducir álbum o elige una canción.\n\nSi Android cierra la aplicación, al volver puedes recuperar el control con Reproducir aquí.") },
                 confirmButton = { TextButton(onClick = { about = false }) { Text("Entendido") } })
         }
     }
