@@ -24,7 +24,7 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel) 
     val snapshot = state.snapshot
     val selected = snapshot?.track != null
     val wantsPlay = snapshot?.status == "playing" && state.ownsAudio
-    val canAct = state.connected && !state.busy
+    val canAct = state.connected && !state.controlsBusy
     val status = when {
         !state.connected -> "Sin conexión al control online"
         !selected -> "Elige una canción"

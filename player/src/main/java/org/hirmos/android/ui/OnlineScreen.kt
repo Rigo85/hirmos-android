@@ -114,7 +114,7 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
                             Text(album.name, fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold)
                             Text(album.artist, color = Muted, modifier = Modifier.padding(top = 8.dp))
                             Text("${album.songCount} canciones", color = Muted, fontSize = 13.sp)
-                            Button(onClick = { model.onlineAlbum(album.id) }, enabled = playback.connected && !playback.busy,
+                            Button(onClick = { model.onlineAlbum(album.id) }, enabled = playback.connected && !playback.controlsBusy,
                                 modifier = Modifier.padding(top = 16.dp).heightIn(min = 48.dp)) {
                                 Icon(PlayIcon, null, Modifier.size(20.dp)); Spacer(Modifier.width(8.dp)); Text("Reproducir álbum")
                             }
@@ -125,7 +125,7 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
                             Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
                                 IconButton(onClick = { if (current) model.onlineControl(if (playback.snapshot?.status == "playing") "pause" else "play")
                                     else model.onlineAlbum(album.id, album.tracks.indexOf(track)) },
-                                    enabled = playback.connected && (!playback.busy || playing)) {
+                                    enabled = playback.connected && (!playback.controlsBusy || playing)) {
                                     Icon(if (playing) PauseIcon else PlayIcon,
                                         if (playing) "Pausar ${track.title}" else "Reproducir ${track.title}", tint = if (current) Amber else Muted)
                                 }

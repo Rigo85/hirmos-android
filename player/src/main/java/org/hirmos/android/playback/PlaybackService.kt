@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.media3.common.*
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.session.*
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -28,6 +29,7 @@ class PlaybackService : MediaSessionService() {
     private lateinit var player: ExoPlayer
     private lateinit var facade: CoordinatedPlayer
     private lateinit var mediaSource: AuthenticatedMediaSource
+    private lateinit var preload: DefaultPreloadManager
     private lateinit var modeStore: PlaybackModeStore
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var onlineRequested = false
@@ -55,7 +57,11 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         modeStore = PlaybackModeStore(this)
         mediaSource = AuthenticatedMediaSource(this, BuildConfig.ALLOW_LAB_HTTP)
-        player = ExoPlayer.Builder(this).setMediaSourceFactory(mediaSource.factory).setMaxSeekToPreviousPositionMs(3_000).build().apply {
+        val builder = DefaultPreloadManager.Builder(this) {
+            DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(6_000L)
+        }.setMediaSourceFactory(mediaSource.factory)
+        preload = builder.build()
+        player = builder.buildExoPlayer(ExoPlayer.Builder(this).setMaxSeekToPreviousPositionMs(3_000)).apply {
             setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             setHandleAudioBecomingNoisy(true)
@@ -127,7 +133,7 @@ class PlaybackService : MediaSessionService() {
             if (ready && onlineRequested) {
                 if (access == null) {
                     connecting?.cancel(); albumRequest?.cancel(); coordinator?.close(); coordinator = null
-                    installedAccess = null; mediaSource.access.set(null); player.pause(); player.clearMediaItems()
+                    installedAccess = null; player.pause(); player.clearMediaItems()
                     app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, message = "Renueva el acceso online para continuar.")
                     facade.refresh()
                 } else if (installedAccess?.cookie != access.cookie || installedAccess?.server != access.server) connectOnline(access)
@@ -177,7 +183,7 @@ class PlaybackService : MediaSessionService() {
                         }
                         LOCAL_SAMPLES -> {
                             connecting?.cancelAndJoin(); albumRequest?.cancelAndJoin(); coordinator?.detach(); coordinator = null
-                            modeStore.save(false); onlineRequested = false; installedAccess = null; mediaSource.access.set(null)
+                            modeStore.save(false); onlineRequested = false; installedAccess = null
                             val checkpoint = withContext(Dispatchers.IO) { checkpoints.load().get() }
                             restoreLocal(checkpoint); app.onlinePlayback.mutable.value = OnlinePlaybackState(); facade.refresh()
                         }
@@ -235,6 +241,7 @@ class PlaybackService : MediaSessionService() {
         restored.cancel(false)
         session?.release()
         facade.release()
+        preload.release()
         session = null
         Log.i(TAG, "service_destroyed")
         super.onDestroy()
@@ -248,7 +255,7 @@ class PlaybackService : MediaSessionService() {
     private fun connectOnline(access: AccessRecord) {
         connecting?.cancel(); albumRequest?.cancel(); coordinator?.close(); coordinator = null
         player.pause(); player.clearMediaItems(); installedAccess = access
-        mediaSource.access.set(access); player.setWakeMode(C.WAKE_MODE_NETWORK)
+        player.setWakeMode(C.WAKE_MODE_NETWORK)
         app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true)
         connecting = serviceScope.launch {
             try {
@@ -256,7 +263,7 @@ class PlaybackService : MediaSessionService() {
                 ensureActive()
                 if (!onlineRequested || app.online.authenticatedAccess.value?.cookie != access.cookie) return@launch
                 val clock = LeaseClock()
-                coordinator = OnlineCoordinator(id, clock, ExoOnlineAudio(player, access, BuildConfig.ALLOW_LAB_HTTP),
+                coordinator = OnlineCoordinator(id, clock, ExoOnlineAudio(player, access, BuildConfig.ALLOW_LAB_HTTP, preload, mediaSource),
                     EndTransitionGuard(this@PlaybackService), app.onlinePlayback,
                     { ref -> HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).track(access, ref) },
                     { scope, snapshot, terminal -> PlaybackSocket(access, id, BuildConfig.ALLOW_LAB_HTTP, clock, scope, snapshot, terminal) },

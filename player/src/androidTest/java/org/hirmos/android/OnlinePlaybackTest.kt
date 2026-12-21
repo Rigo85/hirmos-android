@@ -256,6 +256,100 @@ class OnlinePlaybackTest {
         assertTrue(h.transport.requests.tryReceive().isFailure)
     }
 
+    @Test fun warmupNeverPlaysOrAdvancesBeforeConfirmation() = trial { h ->
+        h.start()
+        onMain { h.audio.position = 166_000 }
+        h.await { h.audio.pending == "b" }
+        delay(1100)
+        assertEquals(1, h.audio.starts)
+        assertEquals("a", h.audio.track)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        onMain { h.audio.end = true; h.coordinator.audioChanged() }
+        val request = h.next()
+        assertEquals("a", h.audio.track)
+        request.ack.complete(reply(wire(3, DEVICE, true).put("attempt", 0)))
+        h.await { h.audio.track == "b" && h.audio.playing }
+        assertEquals(1, h.audio.hits)
+    }
+    @Test fun replacementOfEntryEvenForSameTrackCannotReusePrediction() = trial { h ->
+        h.start()
+        onMain { h.audio.position = 171_000 }
+        h.await { h.audio.pending == "b" }
+        h.emit(wire(3, DEVICE, true).put("attempt", 0).put("queueRevision", 2))
+        h.await { h.audio.track == "b" }
+        assertNull(h.audio.pending)
+        assertEquals(0, h.audio.hits)
+    }
+    @Test fun warmupNeedsBufferedTailAndStopsOnTransfer() = trial { h ->
+        h.start()
+        onMain { h.audio.bufferedToEnd = false; h.audio.position = 171_000 }
+        delay(1200)
+        assertEquals(0, h.audio.starts)
+        onMain { h.audio.bufferedToEnd = true }
+        h.await { h.audio.pending == "b" }
+        h.emit(wire(3, OTHER).put("leaseEpoch", 2))
+        assertNull(h.audio.pending)
+        assertFalse(h.audio.playing)
+    }
+    @Test fun repeatChangeReplansAndPauseDiscards() = trial { h ->
+        h.start()
+        onMain { h.audio.position = 171_000 }
+        h.await { h.audio.pending == "b" }
+        h.emit(wire(3, DEVICE).put("repeatMode", "one"))
+        h.await { h.audio.pending == "a" }
+        onMain { h.coordinator.control("pause") }
+        assertNull(h.audio.pending)
+        assertFalse(h.audio.playing)
+    }
+    @Test fun speculativeFailureDoesNotFailTheCurrentOrNextTrack() = trial { h ->
+        h.start()
+        onMain { h.audio.failPrediction = true; h.audio.position = 171_000 }
+        h.await { h.audio.starts == 1 }
+        delay(1100)
+        assertTrue(h.audio.playing)
+        assertEquals(1, h.audio.starts)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        h.emit(wire(3, DEVICE, true).put("attempt", 0))
+        h.await { h.audio.track == "b" && h.audio.playing }
+        assertEquals(0, h.audio.hits)
+    }
+    @Test fun lastEntryOnlyWrapsWhenRepeatingQueueAndSeekDiscards() = trial { h ->
+        h.start()
+        h.emit(wire(3, DEVICE, true).put("attempt", 0))
+        h.await { h.audio.track == "b" }
+        onMain { h.audio.position = 171_000 }
+        delay(1200)
+        assertEquals(0, h.audio.starts)
+        h.emit(wire(4, DEVICE, true).put("attempt", 0).put("repeatMode", "all"))
+        h.await { h.audio.pending == "a" }
+        onMain { h.coordinator.control("seek", 5_000) }
+        assertNull(h.audio.pending)
+    }
+    @Test fun staleMetadataAfterTransferCannotEvenStartPreload() = trial { h ->
+        h.start()
+        onMain { h.holdNext = true; h.audio.position = 171_000 }
+        h.await { h.nextLookupStarted }
+        h.emit(wire(3, OTHER).put("leaseEpoch", 2))
+        h.lookup.complete(RemoteTrack("b", "B", "Artist", 180_000))
+        delay(150)
+        assertEquals(0, h.audio.starts)
+        assertNull(h.audio.track)
+    }
+    @Test fun progressDoesNotDimControlsOrDropRepeat() = trial { h ->
+        h.start()
+        onMain { h.elapsed = 5100 }
+        val report = h.next()
+        assertTrue(h.view.state.value.reporting)
+        assertFalse(h.view.state.value.controlsBusy)
+        onMain { h.coordinator.repeat("all") }
+        report.ack.complete(reply(wire(3, DEVICE)))
+        val repeat = h.next()
+        assertEquals("playback:repeat", repeat.command.event)
+        assertTrue(h.view.state.value.controlsBusy)
+        repeat.ack.complete(reply(wire(4, DEVICE).put("repeatMode", "all")))
+        h.await { !h.view.state.value.busy }
+    }
+
     private fun trial(holdLookup: Boolean = false, action: suspend (Harness) -> Unit) = runBlocking {
         val harness = onMain { Harness(holdLookup) }
         try { withTimeout(12_000) { action(harness) } } finally { onMain { harness.coordinator.close() } }
@@ -266,9 +360,15 @@ class OnlinePlaybackTest {
         val transport = Transport()
         val lookup = CompletableDeferred<RemoteTrack>()
         var lookupStarted = false
+        var holdNext = false
+        var nextLookupStarted = false
         lateinit var receive: (JSONObject) -> Unit
         val coordinator = OnlineCoordinator(DEVICE, LeaseClock { elapsed }.apply { observe(DATE, 0) }, audio, guard, view,
-            { ref -> lookupStarted = true; if (holdLookup) lookup.await() else RemoteTrack(ref, ref.uppercase(), "Artist", 180_000) },
+            { ref ->
+                lookupStarted = true
+                if (ref == "b") nextLookupStarted = true
+                if (holdLookup || (holdNext && ref == "b")) lookup.await() else RemoteTrack(ref, ref.uppercase(), "Artist", 180_000)
+            },
             { _, snapshot, _ -> receive = snapshot; transport })
         suspend fun emit(value: JSONObject) { onMain { receive(value) }; await { view.state.value.snapshot?.revision == value.getLong("revision") } }
         suspend fun next() = withTimeout(3000) { transport.requests.receive() }
@@ -310,7 +410,22 @@ class OnlinePlaybackTest {
         override val ended get() = end
         override val suppressed = false
         var track: String? = null
-        override fun load(track: RemoteTrack, attempt: Int, position: Long) { this.track = track.id; this.position = position; end = false }
+        override val duration = 180_000L
+        override var bufferedToEnd = true
+        var pending: String? = null
+        var failPrediction = false
+        var starts = 0
+        var hits = 0
+        override fun preload(track: RemoteTrack) {
+            starts++
+            if (failPrediction) throw java.io.IOException()
+            pending = track.id
+        }
+        override fun cancelPreload() { pending = null }
+        override fun load(track: RemoteTrack, attempt: Int, position: Long) {
+            if (pending == track.id) hits++
+            this.track = track.id; this.position = position; end = false
+        }
         override fun play() { wantsPlayback = true }
         override fun pause() { wantsPlayback = false }
         override fun clear() { pause(); track = null; end = false; position = 0 }
