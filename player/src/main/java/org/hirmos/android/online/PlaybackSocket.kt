@@ -26,11 +26,17 @@ enum class SocketStatus { CONNECTING, CONNECTED, DISCONNECTED, CLOSED }
 
 /** Engine.IO 2.1 waits for onClosed. Complete a peer-initiated close so OkHttp
  * delivers that callback without waiting for the peer's TCP timeout. */
-internal class PlaybackWebSockets(private val client: WebSocket.Factory) : WebSocket.Factory {
-    override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket =
-        client.newWebSocket(request, object : WebSocketListener() {
+internal class PlaybackWebSockets(
+    private val client: WebSocket.Factory, private val timing: ControlTiming? = null,
+) : WebSocket.Factory {
+    override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+        val channel = Any()
+        val socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = listener.onOpen(webSocket, response)
-            override fun onMessage(webSocket: WebSocket, text: String) = listener.onMessage(webSocket, text)
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                timing?.received(channel, text)
+                listener.onMessage(webSocket, text)
+            }
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) = listener.onMessage(webSocket, bytes)
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 listener.onClosing(webSocket, code, reason)
@@ -42,6 +48,14 @@ internal class PlaybackWebSockets(private val client: WebSocket.Factory) : WebSo
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
                 listener.onFailure(webSocket, t, response)
         })
+        val probe = timing ?: return socket
+        return object : WebSocket by socket {
+            override fun send(text: String): Boolean {
+                probe.sending(channel, text)
+                return socket.send(text)
+            }
+        }
+    }
 }
 
 interface PlaybackTransport {
@@ -58,7 +72,9 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
     private val scope: CoroutineScope, private val snapshot: (JSONObject) -> Unit,
     private val terminal: (String) -> Unit,
     private val ackTimeoutMs: Long = 4000,
+    metrics: PlaybackMetrics? = null,
 ) : PlaybackTransport {
+    private val timing = metrics?.control
     private val mutable = MutableStateFlow(SocketStatus.CONNECTING)
     override val status = mutable.asStateFlow()
     override var connectionId = 0L
@@ -89,7 +105,7 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
             .setReconnection(true).setReconnectionAttempts(3).setReconnectionDelay(500)
             .setReconnectionDelayMax(2000).setRandomizationFactor(.4).setTimeout(5000)
             .setExtraHeaders(mapOf("Cookie" to listOf("${cookie.name}=${cookie.value}")))
-            .setAuth(auth).build().apply { callFactory = client; webSocketFactory = PlaybackWebSockets(client) }
+            .setAuth(auth).build().apply { callFactory = client; webSocketFactory = PlaybackWebSockets(client, timing) }
         socket = IO.socket(URI.create(server.origin), options)
         socket.on(Socket.EVENT_CONNECT) { scope.launch {
             if (!closed) { budget?.cancel(); connectionId++; mutable.value = SocketStatus.CONNECTED; sync(); log("connected") }
@@ -113,6 +129,7 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
         } }
         for (name in listOf("playback:snapshot", "playback:state")) socket.on(name) { args ->
             val value = args.firstOrNull() as? JSONObject
+            if (value != null && name == "playback:snapshot") timing?.decoded(value, ack = false)
             scope.launch { if (!closed) { if (value != null) snapshot(value) else fail("El servidor envió un estado incompatible.") } }
         }
         socket.on("playback:error") { args -> scope.launch {
@@ -151,7 +168,13 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
             EventThread.exec {
                 if (closed || !socket.connected() || !result.isActive) result.complete(null)
                 else socket.emit(command.event, arrayOf(JSONObject(command.body)), object : AckWithTimeout(ackTimeoutMs) {
-                    override fun onSuccess(vararg args: Any?) { result.complete(args.firstOrNull() as? JSONObject) }
+                    override fun onSuccess(vararg args: Any?) {
+                        val reply = args.firstOrNull() as? JSONObject
+                        if (command.event == "playback:control" && result.isActive) {
+                            reply?.optJSONObject("snapshot")?.let { timing?.decoded(it, ack = true) }
+                        }
+                        result.complete(reply)
+                    }
                     override fun onTimeout() { result.complete(null) }
                 })
             }

@@ -2,6 +2,7 @@ package org.hirmos.android.online
 
 /** One volatile, bounded diagnostic trace per online connection. No server or media identifiers. */
 class PlaybackMetrics(private val now: () -> Long) {
+    internal val control = ControlTiming(now)
     private val origin = now()
     private val rows = ArrayDeque<String>()
     private var nextNumber = 0
@@ -11,6 +12,7 @@ class PlaybackMetrics(private val now: () -> Long) {
     private class Transition(val end: Long) {
         var request: Long? = null
         var confirmation: Long? = null
+        var delivery: String? = null
         var loaded: Long? = null
         var reused = false
     }
@@ -25,19 +27,26 @@ class PlaybackMetrics(private val now: () -> Long) {
 
     @Synchronized internal fun end() {
         val at = now()
+        control.clear()
         transition = Transition(at)
         record("event=end", at)
     }
 
     @Synchronized internal fun requesting() {
         val pending = transition ?: return
-        if (pending.request == null) pending.request = now()
+        val at = now()
+        if (pending.request == null) pending.request = at
+        control.begin(at)
     }
 
-    @Synchronized internal fun confirmed() {
+    @Synchronized internal fun confirmed(snapshot: Any? = null, entered: Long? = null, entries: Int = 0) {
         val pending = transition ?: return
         if (pending.request == null || pending.confirmation != null) cancel()
-        else pending.confirmation = now()
+        else {
+            val at = now()
+            pending.confirmation = at
+            pending.delivery = control.finish(snapshot, entered, at, entries)
+        }
     }
 
     @Synchronized internal fun loading(reused: Boolean) {
@@ -49,6 +58,7 @@ class PlaybackMetrics(private val now: () -> Long) {
 
     @Synchronized internal fun cancel(stopped: Boolean = false) {
         if (transition != null) record(if (stopped) "event=stopped" else "event=interrupted")
+        control.clear()
         transition = null
     }
 
@@ -57,10 +67,12 @@ class PlaybackMetrics(private val now: () -> Long) {
         record("event=playing active=$active", at)
         if (!active) return
         val pending = transition ?: return
+        control.clear()
         transition = null
         val sent = pending.request ?: return
         val confirmed = pending.confirmation ?: return
         val loaded = pending.loaded ?: return
+        pending.delivery?.let { record(it, at) }
         record("event=advance reused=${pending.reused} totalMs=${at - pending.end} " +
             "waitMs=${sent - pending.end} controlMs=${confirmed - sent} " +
             "lookupMs=${loaded - confirmed} playerMs=${at - loaded}", at)

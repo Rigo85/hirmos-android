@@ -365,6 +365,7 @@ class OnlineCoordinator(
 
     private suspend fun accept(wire: JSONObject, connection: Long? = null): PlaybackSnapshot? {
         if (stopped || blocked) return null
+        val entered = metrics?.control?.entering()
         return try { reduction.withLock {
             val next = withContext(Dispatchers.Default) { reducer.accept(wire) }
             if (next == null) { transport.sync(); return@withLock null }
@@ -380,7 +381,7 @@ class OnlineCoordinator(
                 else if (next.status != "playing") metrics.cancel(stopped = next.status == "stopped")
                 else if (next.anchor != old.anchor) {
                     if (old.anchor == ended && next.anchor.instance != old.anchor.instance &&
-                        next.anchor.attempt == 0 && next.position == 0L) metrics.confirmed()
+                        next.anchor.attempt == 0 && next.position == 0L) metrics.confirmed(wire, entered, next.queue.size)
                     else metrics.cancel()
                 }
             }

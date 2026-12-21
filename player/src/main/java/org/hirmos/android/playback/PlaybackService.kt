@@ -351,7 +351,7 @@ class PlaybackService : MediaSessionService() {
                 coordinator = OnlineCoordinator(id, clock, ExoOnlineAudio(player, access, BuildConfig.ALLOW_LAB_HTTP, preload, mediaSource, trace),
                     EndTransitionGuard(this@PlaybackService), app.onlinePlayback,
                     { ref -> HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).track(access, ref) },
-                    { scope, snapshot, terminal -> PlaybackSocket(access, id, BuildConfig.ALLOW_LAB_HTTP, clock, scope, snapshot, terminal) },
+                    { scope, snapshot, terminal -> PlaybackSocket(access, id, BuildConfig.ALLOW_LAB_HTTP, clock, scope, snapshot, terminal, metrics = trace) },
                     { facade.refresh() }, { albumRequest?.cancel() }, metrics = trace)
                 facade.refresh()
             } catch (e: CancellationException) { throw e }

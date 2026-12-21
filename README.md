@@ -77,6 +77,14 @@ recursos, sin títulos, URL ni datos de cuenta. `totalMs` mide el tiempo
 desde el final observado hasta que Media3 indica reproducción. La salida
 de audio puede añadir latencia. La carga de batería es la del dispositivo.
 
+Cada avance natural medido tiene un evento `delivery` con el mismo instante.
+`via` identifica la respuesta que permitió avanzar (`ack` o `snapshot`).
+`entries` cuenta la cola y `bytes` mide el mensaje de texto en UTF-8.
+La suma de `submitMs`, `roundTripMs`, `decodeMs`, `dispatchMs` y `reduceMs`
+da el `controlMs` del avance. `roundTripMs` incluye transporte, servidor y
+esperas hasta recibir el mensaje completo. Si la atribución es dudosa,
+`via=unknown` conserva el total del avance sin estimar sus componentes.
+
 Las órdenes ya enviadas conservan su identificador ante un reintento por falta
 de confirmación. Solo una acción explícita del usuario reclama el audio.
 La interfaz permite reproducir, pausar, buscar posición, anterior/siguiente y
