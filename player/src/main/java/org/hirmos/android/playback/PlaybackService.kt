@@ -2,9 +2,14 @@ package org.hirmos.android.playback
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.TrafficStats
+import android.os.BatteryManager
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.PowerManager
+import android.os.SystemClock
 import android.os.Bundle
 import android.util.Log
 import androidx.media3.common.*
@@ -23,6 +28,8 @@ import org.hirmos.android.BuildConfig
 import org.hirmos.android.network.*
 import org.hirmos.android.online.*
 import kotlinx.coroutines.*
+import java.io.FileDescriptor
+import java.io.PrintWriter
 
 @UnstableApi
 class PlaybackService : MediaSessionService() {
@@ -34,6 +41,7 @@ class PlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var onlineRequested = false
     private var coordinator: OnlineCoordinator? = null
+    private var metrics: PlaybackMetrics? = null
     private var connecting: Job? = null
     private var albumRequest: Job? = null
     private var installedAccess: AccessRecord? = null
@@ -81,13 +89,17 @@ class PlaybackService : MediaSessionService() {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     handler.removeCallbacks(checkpointTick)
                     if (isPlaying) handler.postDelayed(checkpointTick, 5_000)
-                    Log.i(TAG, "playing=$isPlaying media=${currentMediaItem?.mediaId} position=$currentPosition")
+                    metrics?.let {
+                        it.playing(isPlaying)
+                        if (isPlaying || !playWhenReady) sampleResources(it)
+                    }
+                    Log.i(TAG, "playing=$isPlaying position=$currentPosition")
                 }
                 override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
-                    Log.i(TAG, "transition media=${item?.mediaId} reason=$reason")
+                    Log.i(TAG, "transition reason=$reason")
                 }
                 override fun onPlayerError(error: PlaybackException) {
-                    Log.e(TAG, "playback_failed media=${currentMediaItem?.mediaId} code=${error.errorCodeName}")
+                    Log.e(TAG, "playback_failed code=${error.errorCodeName}")
                     val response = generateSequence(error.cause) { it.cause }
                         .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>().firstOrNull()
                     coordinator?.audioFailed(when {
@@ -133,7 +145,7 @@ class PlaybackService : MediaSessionService() {
             if (ready && onlineRequested) {
                 if (access == null) {
                     connecting?.cancel(); albumRequest?.cancel(); coordinator?.close(); coordinator = null
-                    installedAccess = null; player.pause(); player.clearMediaItems()
+                    metrics = null; installedAccess = null; player.pause(); player.clearMediaItems()
                     app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, message = "Renueva el acceso online para continuar.")
                     facade.refresh()
                 } else if (installedAccess?.cookie != access.cookie || installedAccess?.server != access.server) connectOnline(access)
@@ -183,7 +195,7 @@ class PlaybackService : MediaSessionService() {
                         }
                         LOCAL_SAMPLES -> {
                             connecting?.cancelAndJoin(); albumRequest?.cancelAndJoin(); coordinator?.detach(); coordinator = null
-                            modeStore.save(false); onlineRequested = false; installedAccess = null
+                            modeStore.save(false); onlineRequested = false; installedAccess = null; metrics = null
                             val checkpoint = withContext(Dispatchers.IO) { checkpoints.load().get() }
                             restoreLocal(checkpoint); app.onlinePlayback.mutable.value = OnlinePlaybackState(); facade.refresh()
                         }
@@ -233,6 +245,29 @@ class PlaybackService : MediaSessionService() {
             repeatMode = player.repeatMode))
     }
 
+    // Android's privileged service dump only. No diagnostics endpoint, file, or session command.
+    override fun dump(fd: FileDescriptor, writer: PrintWriter, args: Array<out String>?) {
+        if (args?.contains("hirmos-metrics") == true) {
+            val rows = metrics?.snapshot()
+            if (rows == null) writer.println("hirmosPlayback=inactive") else rows.forEach(writer::println)
+        } else super.dump(fd, writer, args)
+    }
+
+    // Sample at playback boundaries, never on a periodic wakeup or on the player thread.
+    private fun sampleResources(trace: PlaybackMetrics) {
+        serviceScope.launch(Dispatchers.Default) {
+            try {
+                val battery = getSystemService(BatteryManager::class.java)
+                val power = getSystemService(PowerManager::class.java)
+                trace.resources(Process.getElapsedCpuTime(), Debug.getPss(), TrafficStats.getUidRxBytes(Process.myUid()),
+                    battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER),
+                    battery.isCharging, power.isInteractive)
+            } catch (_: RuntimeException) {
+                // An unavailable device counter must not affect playback.
+            }
+        }
+    }
+
     override fun onDestroy() {
         saveCheckpoint()
         destroyed = true
@@ -254,7 +289,7 @@ class PlaybackService : MediaSessionService() {
     }
     private fun connectOnline(access: AccessRecord) {
         connecting?.cancel(); albumRequest?.cancel(); coordinator?.close(); coordinator = null
-        player.pause(); player.clearMediaItems(); installedAccess = access
+        metrics = null; player.pause(); player.clearMediaItems(); installedAccess = access
         player.setWakeMode(C.WAKE_MODE_NETWORK)
         app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true)
         connecting = serviceScope.launch {
@@ -263,11 +298,13 @@ class PlaybackService : MediaSessionService() {
                 ensureActive()
                 if (!onlineRequested || app.online.authenticatedAccess.value?.cookie != access.cookie) return@launch
                 val clock = LeaseClock()
-                coordinator = OnlineCoordinator(id, clock, ExoOnlineAudio(player, access, BuildConfig.ALLOW_LAB_HTTP, preload, mediaSource),
+                val trace = PlaybackMetrics(SystemClock::elapsedRealtime)
+                metrics = trace
+                coordinator = OnlineCoordinator(id, clock, ExoOnlineAudio(player, access, BuildConfig.ALLOW_LAB_HTTP, preload, mediaSource, trace),
                     EndTransitionGuard(this@PlaybackService), app.onlinePlayback,
                     { ref -> HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).track(access, ref) },
                     { scope, snapshot, terminal -> PlaybackSocket(access, id, BuildConfig.ALLOW_LAB_HTTP, clock, scope, snapshot, terminal) },
-                    { facade.refresh() }, { albumRequest?.cancel() })
+                    { facade.refresh() }, { albumRequest?.cancel() }, metrics = trace)
                 facade.refresh()
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { showOnlineMessage("No pudimos conectar el reproductor online.") }

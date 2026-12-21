@@ -24,6 +24,44 @@ import java.time.format.DateTimeFormatter
 
 @RunWith(AndroidJUnit4::class)
 class OnlinePlaybackTest {
+    @androidx.media3.common.util.UnstableApi
+    @Test fun diagnosticReadsAreBoundedToTheAuthorizedStreamAndHaveNoIdentifiers() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse.Builder().code(206).addHeader("Content-Range", "bytes 9-11/12")
+                .body("end").build())
+            server.start()
+            val origin = server.url("/").toString().replace("localhost", "127.0.0.1")
+            val url = origin + "api/music/tracks/private-track/stream?playbackRequest=private-request"
+            val access = AccessRecord(origin, SessionInfo(Account("id", "private@example.test", "name", "user"),
+                Long.MAX_VALUE), "auth=private-cookie; Path=/")
+            val metrics = PlaybackMetrics { 0L }
+            val media = AuthenticatedMediaSource(androidx.test.core.app.ApplicationProvider.getApplicationContext(), true)
+            val item = androidx.media3.common.MediaItem.fromUri(url)
+            val spec = androidx.media3.datasource.DataSpec.Builder().setUri(url).setPosition(9).build()
+            val source = media.streams.createDataSource()
+            try {
+                media.authorize(url, access, metrics.stream())
+                assertEquals(3L, source.open(spec))
+                val data = ByteArray(3)
+                assertEquals(3, source.read(data, 0, data.size))
+                assertEquals("end", data.decodeToString())
+                media.retire(item)
+                source.close()
+                val sent = server.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals("bytes=9-", sent?.headers?.get("Range"))
+                assertEquals("auth=private-cookie", sent?.headers?.get("Cookie"))
+                assertEquals("close", sent?.headers?.get("Connection"))
+                val rows = metrics.snapshot()
+                assertTrue(rows.any { "event=headers n=1 code=206 h2=false length=3" in it })
+                assertTrue(rows.any { "event=first n=1 offset=9" in it })
+                assertTrue(rows.any { "event=read n=1 offset=9 bytes=3" in it })
+                assertTrue(rows.none { "private" in it || "http:" in it || "auth=" in it })
+                try { source.open(spec); fail("Retired stream was allowed") } catch (_: java.io.IOException) {}
+                assertEquals(1, server.requestCount)
+            } finally { source.close(); media.close() }
+        }
+    }
+
     @Test fun peerCloseReachesEngineWithoutWaitingForTcpTimeout() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
@@ -172,6 +210,7 @@ class OnlinePlaybackTest {
         pause.ack.complete(reply(wire(4, owner = DEVICE, second = true).put("status", "paused")))
         h.await { !h.view.state.value.busy }
         assertFalse(h.audio.wantsPlayback)
+        assertTrue(h.metrics.snapshot().none { "event=advance" in it })
     }
     @Test fun transferFencesAudioAndLateAckCannotReacquire() = trial { h ->
         h.start()
@@ -270,6 +309,7 @@ class OnlinePlaybackTest {
         request.ack.complete(reply(wire(3, DEVICE, true).put("attempt", 0)))
         h.await { h.audio.track == "b" && h.audio.playing }
         assertEquals(1, h.audio.hits)
+        assertEquals(1, h.metrics.snapshot().count { "event=advance reused=true" in it })
     }
     @Test fun replacementOfEntryEvenForSameTrackCannotReusePrediction() = trial { h ->
         h.start()
@@ -312,6 +352,18 @@ class OnlinePlaybackTest {
         h.emit(wire(3, DEVICE, true).put("attempt", 0))
         h.await { h.audio.track == "b" && h.audio.playing }
         assertEquals(0, h.audio.hits)
+    }
+    @Test fun serverStoppingAtQueueEndIsNeitherAnInterruptionNorAnAdvance() = trial { h ->
+        h.start()
+        h.emit(wire(3, DEVICE, true).put("attempt", 0))
+        h.await { h.audio.track == "b" && h.audio.playing }
+        onMain { h.audio.end = true; h.coordinator.audioChanged() }
+        h.next().ack.complete(reply(wire(4, DEVICE, true).put("attempt", 0)
+            .put("status", "stopped").put("renderPhase", "paused")))
+        h.await { !h.view.state.value.busy && h.audio.track == null }
+        val trace = h.metrics.snapshot()
+        assertEquals(1, trace.count { "event=stopped" in it })
+        assertTrue(trace.none { "event=advance" in it || "event=interrupted" in it })
     }
     @Test fun lastEntryOnlyWrapsWhenRepeatingQueueAndSeekDiscards() = trial { h ->
         h.start()
@@ -356,7 +408,8 @@ class OnlinePlaybackTest {
     }
     private class Harness(holdLookup: Boolean) {
         var elapsed = 0L
-        val audio = Audio(); val guard = Guard(); val view = OnlinePlaybackProjection()
+        val metrics = PlaybackMetrics { elapsed }
+        val audio = Audio(metrics); val guard = Guard(); val view = OnlinePlaybackProjection()
         val transport = Transport()
         val lookup = CompletableDeferred<RemoteTrack>()
         var lookupStarted = false
@@ -369,7 +422,7 @@ class OnlinePlaybackTest {
                 if (ref == "b") nextLookupStarted = true
                 if (holdLookup || (holdNext && ref == "b")) lookup.await() else RemoteTrack(ref, ref.uppercase(), "Artist", 180_000)
             },
-            { _, snapshot, _ -> receive = snapshot; transport })
+            { _, snapshot, _ -> receive = snapshot; transport }, metrics = metrics)
         suspend fun emit(value: JSONObject) { onMain { receive(value) }; await { view.state.value.snapshot?.revision == value.getLong("revision") } }
         suspend fun next() = withTimeout(3000) { transport.requests.receive() }
         suspend fun await(condition: () -> Boolean) { withTimeout(4000) { while (!onMain(condition)) delay(20) } }
@@ -401,7 +454,7 @@ class OnlinePlaybackTest {
         override fun sync() {}
         override fun close() { status.value = SocketStatus.CLOSED }
     }
-    private class Audio : OnlineAudio {
+    private class Audio(private val metrics: PlaybackMetrics) : OnlineAudio {
         override var position = 0L
         override val playing get() = wantsPlayback && !end
         override var wantsPlayback = false
@@ -423,10 +476,11 @@ class OnlinePlaybackTest {
         }
         override fun cancelPreload() { pending = null }
         override fun load(track: RemoteTrack, attempt: Int, position: Long) {
+            metrics.loading(pending == track.id)
             if (pending == track.id) hits++
             this.track = track.id; this.position = position; end = false
         }
-        override fun play() { wantsPlayback = true }
+        override fun play() { wantsPlayback = true; metrics.playing(true) }
         override fun pause() { wantsPlayback = false }
         override fun clear() { pause(); track = null; end = false; position = 0 }
     }

@@ -18,6 +18,7 @@ class OnlineCoordinator(
     private val changed: () -> Unit = {},
     private val cancelPendingSelection: () -> Unit = {},
     dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val metrics: PlaybackMetrics? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val reducer = SnapshotReducer()
@@ -181,6 +182,7 @@ class OnlineCoordinator(
             val budget = minOf(12_000L, clock.remaining(state.expiresAt))
             val deadline = clock.monotonic() + budget
             guard.acquire(budget)
+            metrics?.end()
             pendingEnd = PendingEnd(state, deadline, scope.launch {
                 delay(budget.coerceAtLeast(1))
                 cancelPendingEnd()
@@ -192,6 +194,7 @@ class OnlineCoordinator(
         update()
     }
     private fun cancelPendingEnd() {
+        metrics?.cancel()
         val pending = pendingEnd ?: return
         pendingEnd = null
         pending.timer.cancel()
@@ -254,7 +257,10 @@ class OnlineCoordinator(
                     var basis: PlaybackSnapshot = before
                     for (logicalAttempt in 0..1) {
                         val command = build(basis)
-                        if (transition) Log.d("HirmosOnline", "advance=request")
+                        if (transition) {
+                            metrics?.requesting()
+                            Log.d("HirmosOnline", "advance=request")
+                        }
                         val reply = transport.deliver(command)
                         if (transition) Log.d("HirmosOnline", "advance=" + if (reply == null) "unconfirmed" else "reply")
                         if (reply == null) { update(message = "No pudimos confirmar la orden. Conservamos el estado del servidor."); return@withTimeout }
@@ -328,6 +334,20 @@ class OnlineCoordinator(
             if (next == null) { transport.sync(); return@withLock null }
             if (connection == transport.connectionId && wire.has("queue") && wire.getLong("revision") == next.revision)
                 synchronizedConnection = connection
+            // The socket can deliver the authoritative change before the command reply.
+            // Time only uninterrupted advances. Ignore delayed replies after starting the next item.
+            val old = current
+            if (metrics != null && old != null) {
+                if (!owns(next) || next.session != old.session || next.queueRevision != old.queueRevision ||
+                    next.anchor.epoch != old.anchor.epoch || pauseRequested ||
+                    next.phase in setOf("error", "blocked")) metrics.cancel()
+                else if (next.status != "playing") metrics.cancel(stopped = next.status == "stopped")
+                else if (next.anchor != old.anchor) {
+                    if (old.anchor == ended && next.anchor.instance != old.anchor.instance &&
+                        next.anchor.attempt == 0 && next.position == 0L) metrics.confirmed()
+                    else metrics.cancel()
+                }
+            }
             current = next
             resumePendingEnd()
             reconcile(); next

@@ -44,6 +44,30 @@ de reproducción. El bloqueo parcial de CPU respeta ese mismo límite.
 Si el servidor inicia el cierre del WebSocket, el cliente lo confirma para
 que el transporte detecte la desconexión y pueda reconectar enseguida.
 
+Cuando quedan como máximo 15 segundos y el final ya está en memoria, el
+reproductor intenta preparar unos 6 segundos de la siguiente pista. Solo la
+usa si el servidor confirma la entrada prevista. Preparar una canción no
+crea una escucha. El cliente de audio usa HTTP/1.1 sobre TLS para mantener
+una lectura progresiva incluso detrás de proxies con tiempos de espera
+inferiores al intervalo entre actualizaciones de ventana de HTTP/2.
+Al terminar cada respuesta de audio cierra esa conexión. La siguiente
+precarga abre la suya para evitar reutilizar un socket que el servidor
+haya cerrado por inactividad. La API y el canal de control conservan sus
+conexiones independientes.
+
+Para diagnosticar el reproductor con un dispositivo de pruebas autorizado,
+ejecuta el siguiente comando mientras la sesión online sigue activa.
+
+```bash
+adb shell dumpsys activity service org.example.hirmos.lab/org.hirmos.android.playback.PlaybackService hirmos-metrics
+```
+
+El servicio conserva en memoria hasta 512 eventos de la conexión actual.
+El bloque incluye tiempos del reproductor, rangos leídos y muestras de
+recursos, sin títulos, URL ni datos de cuenta. `totalMs` mide el tiempo
+desde el final observado hasta que Media3 indica reproducción. La salida
+de audio puede añadir latencia. La carga de batería es la del dispositivo.
+
 Las órdenes ya enviadas conservan su identificador ante un reintento por falta
 de confirmación. Solo una acción explícita del usuario reclama el audio.
 La interfaz permite reproducir, pausar, buscar posición, anterior/siguiente y
