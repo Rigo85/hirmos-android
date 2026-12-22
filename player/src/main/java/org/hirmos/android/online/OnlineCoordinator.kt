@@ -241,10 +241,9 @@ class OnlineCoordinator(
             synchronizedConnection != transport.connectionId) return
         pendingEnd = null
         pending.timer.cancel()
-        execute(expected = state.anchor, transition = true, timeoutMs = remaining) { before -> PlaybackCommand.create("control", before) {
-            put("action", "next"); put("reason", "ended"); put("anchor", before.anchor.json())
-            put("positionMs", audio.position.coerceIn(0, 86_400_000))
-        } }
+        execute(expected = state.anchor, transition = true, timeoutMs = remaining) { before ->
+            PlaybackCommand.ended(before, audio.position)
+        }
     }
     fun audioFailed(code: String, retryAfterMs: Long = 0, phase: String = "stream") {
         val state = current ?: return

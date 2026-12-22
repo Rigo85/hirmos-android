@@ -19,7 +19,7 @@ data class PlaybackSnapshot(
     val index get() = queue.indexOfFirst { it.id == anchor.item }
 }
 
-/** Queue-less heartbeats are only meaningful on the exact queue revision already known. */
+/** Heartbeats and natural-end ACKs can reuse only the exact queue already known. */
 class SnapshotReducer {
     var value: PlaybackSnapshot? = null; private set
     fun clear() { value = null }
@@ -66,6 +66,13 @@ class SnapshotReducer {
 /** Captured once per logical operation, including across an ACK retry. */
 data class PlaybackCommand(val event: String, val body: String) {
     companion object {
+        fun ended(snapshot: PlaybackSnapshot, positionMs: Long) = create("control", snapshot) {
+            put("action", "next"); put("reason", "ended"); put("anchor", snapshot.anchor.json())
+            put("positionMs", positionMs.coerceIn(0, 86_400_000))
+            // Older v6 servers ignore this preference and still return a full snapshot.
+            put("knownQueue", JSONObject().put("sessionId", snapshot.session).put("queueRevision", snapshot.queueRevision))
+        }
+
         fun create(name: String, snapshot: PlaybackSnapshot, fill: JSONObject.() -> Unit = {}): PlaybackCommand {
             val body = JSONObject().put("commandId", UUID.randomUUID().toString()).put("expectedRevision", snapshot.revision).apply(fill)
             return PlaybackCommand("playback:$name", body.toString())

@@ -89,12 +89,15 @@ class OnlinePlaybackTest {
     }
     @Test fun partialQueueRevisionAndStaleSnapshots() {
         val reducer = SnapshotReducer()
-        assertNotNull(reducer.accept(wire()))
+        val original = reducer.accept(wire())!!
         assertEquals(1L, reducer.accept(wire(0))!!.revision)
         val partial = wire(2).apply { remove("queue") }
-        assertEquals(2, reducer.accept(partial)!!.queue.size)
+        assertSame(original.queue, reducer.accept(partial)!!.queue)
         assertNull(reducer.accept(wire(3).apply { remove("queue"); put("queueRevision", 2) }))
+        assertNull(reducer.accept(wire(3).apply { remove("queue"); put("sessionId", OTHER) }))
         assertEquals(2L, reducer.value!!.revision)
+        reducer.clear()
+        assertNull(reducer.accept(partial))
     }
     @Test fun rejectsProtocolAndMismatchedCurrentEntry() {
         for (bad in listOf(wire().put("protocolVersion", 5), wire().put("currentTrackRef", "unexpected"))) {
@@ -154,6 +157,67 @@ class OnlinePlaybackTest {
         assertEquals("a", h.audio.track)
         request.ack.complete(reply(wire(3, owner = DEVICE, second = true)))
         h.await { h.audio.track == "b" && h.audio.wantsPlayback && !h.guard.held }
+    }
+    @Test fun compactEndAndFollowingFullBroadcastLoadTheSuccessorOnlyOnce() = trial { h ->
+        h.start()
+        val before = h.coordinator.snapshot!!
+        onMain { h.audio.end = true; h.coordinator.audioChanged() }
+        val request = h.next()
+        val base = JSONObject(request.command.body).getJSONObject("knownQueue")
+        assertEquals(before.session, base.getString("sessionId"))
+        assertEquals(before.queueRevision, base.getLong("queueRevision"))
+        assertEquals("a", h.audio.track)
+        request.ack.complete(reply(wire(3, DEVICE, true).apply { remove("queue") }))
+        h.await { h.audio.track == "b" && h.audio.playing && !h.guard.held }
+        assertSame(before.queue, h.coordinator.snapshot!!.queue)
+        h.emit(wire(3, DEVICE, true))
+        h.emit(wire(4, DEVICE, true))
+        assertEquals(2, h.audio.loads)
+        assertEquals(0, h.transport.syncs)
+    }
+    @Test fun compactEndWithoutMatchingBaseRequestsFullStateBeforePlaying() = trial { h ->
+        h.start()
+        onMain { h.audio.end = true; h.coordinator.audioChanged() }
+        h.next().ack.complete(reply(wire(3, DEVICE, true).apply { remove("queue"); put("queueRevision", 2) }))
+        h.await { h.transport.syncs == 1 && !h.guard.held }
+        assertEquals("a", h.audio.track)
+        assertFalse(h.audio.playing)
+        assertEquals(2L, h.coordinator.snapshot!!.revision)
+        h.emit(wire(3, DEVICE, true).put("queueRevision", 2))
+        h.await { h.audio.track == "b" && h.audio.playing }
+        assertEquals(2, h.audio.loads)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+    @Test fun lateCompactEndCannotUndoANewerTransferAndQueueEdit() = trial { h ->
+        h.start()
+        onMain { h.audio.end = true; h.coordinator.audioChanged() }
+        val request = h.next()
+        h.emit(wire(4, OTHER).put("leaseEpoch", 2).put("queueRevision", 2))
+        request.ack.complete(reply(wire(3, DEVICE, true).apply { remove("queue") }))
+        h.await { !h.view.state.value.busy }
+        assertEquals(4L, h.coordinator.snapshot!!.revision)
+        assertFalse(h.audio.playing)
+        assertEquals(1, h.audio.loads)
+        assertEquals(0, h.transport.syncs)
+    }
+    @Test fun compactRepeatCreatesANewExecutionOfTheSameTrack() = trial { h ->
+        h.start()
+        h.emit(wire(3, DEVICE).put("repeatMode", "one"))
+        onMain { h.audio.end = true; h.coordinator.audioChanged() }
+        val repeated = wire(4, DEVICE).put("repeatMode", "one")
+            .put("playbackInstanceId", "40000000-0000-4000-8000-000000000003")
+        h.next().ack.complete(reply(repeated.apply { remove("queue") }))
+        h.await { h.audio.loads == 2 && h.audio.playing }
+        assertEquals("a", h.audio.track)
+        assertEquals(repeated.getString("playbackInstanceId"), h.coordinator.snapshot!!.anchor.instance)
+    }
+    @Test fun manualNextDoesNotRequestCompactAcknowledgement() = trial { h ->
+        h.start()
+        onMain { h.coordinator.control("next") }
+        val request = h.next()
+        assertFalse(JSONObject(request.command.body).has("knownQueue"))
+        request.ack.complete(reply(wire(3, DEVICE, true)))
+        h.await { h.audio.track == "b" && h.audio.playing }
     }
     @Test fun reconnectAfterBufferedEndAdvancesOnceAfterFreshSnapshot() = trial { h ->
         h.start()
@@ -334,6 +398,16 @@ class OnlinePlaybackTest {
         val state = SnapshotReducer().accept(fixture.getJSONObject("playback"))!!
         assertEquals(fixture.getJSONObject("album").getJSONArray("tracks").getJSONObject(0).getString("id"), state.track)
         assertEquals(0, state.index)
+        val expected = fixture.getJSONObject("ended")
+        val actual = JSONObject(PlaybackCommand.ended(state, expected.getLong("positionMs")).body)
+        fun compare(left: JSONObject, right: JSONObject) {
+            assertEquals(left.length(), right.length())
+            for (key in left.keys()) {
+                if (left.get(key) is JSONObject) compare(left.getJSONObject(key), right.getJSONObject(key))
+                else assertEquals(left.get(key), right.get(key))
+            }
+        }
+        compare(expected, actual.put("commandId", expected.getString("commandId")))
     }
     @Test fun failureIsReportedOnceAndRetryAfterIsPreserved() = trial { h ->
         h.start()
@@ -503,7 +577,8 @@ class OnlinePlaybackTest {
         override suspend fun deliver(command: PlaybackCommand): JSONObject? {
             val ack = CompletableDeferred<JSONObject?>(); requests.send(Request(command, ack)); return ack.await()
         }
-        override fun sync() {}
+        var syncs = 0
+        override fun sync() { syncs++ }
         override fun close() {
             status.value = SocketStatus.CLOSED
             if (failClose) throw IllegalStateException("failure closing a socket")
@@ -524,6 +599,7 @@ class OnlinePlaybackTest {
         var failPrediction = false
         var starts = 0
         var hits = 0
+        var loads = 0
         override fun preload(track: RemoteTrack) {
             starts++
             if (failPrediction) throw java.io.IOException()
@@ -531,6 +607,7 @@ class OnlinePlaybackTest {
         }
         override fun cancelPreload() { pending = null }
         override fun load(track: RemoteTrack, attempt: Int, position: Long) {
+            loads++
             metrics.loading(pending == track.id)
             if (pending == track.id) hits++
             this.track = track.id; this.position = position; end = false

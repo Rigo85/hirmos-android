@@ -24,6 +24,13 @@ recupera la cola del servidor sin iniciar audio por su cuenta.
 
 El modo online usa el protocolo 6. El servidor gestiona la cola y el permiso
 de reproducción. Los comandos conservan su UUID al reintentarse.
+Al terminar una pista, Android incluye en `knownQueue` el identificador de
+la sesión y la revisión de la cola que ya tiene. Si ambos coinciden tras
+avanzar, el servidor puede confirmar la siguiente reproducción sin volver a
+enviar la lista en esa respuesta. La aplicación espera la confirmación del
+servidor para empezar a sonar. Acepta también la respuesta completa de
+servidores anteriores y pide sincronización si le falta la cola indicada.
+
 Las dos muestras locales siguen disponibles en el laboratorio. Las descargas
 nativas y la paridad con la PWA están pendientes.
 El proyecto, recursos y pruebas Android viven aquí, con un único módulo `player`.
@@ -144,7 +151,8 @@ node apk/tools/verify-online-contract.mjs # desde la raíz del repositorio app
 ```
 
 `OnlinePlaybackTest` cubre el cierre del WebSocket por el servidor,
-autoridad de reproducción, estados parciales y antiguos,
+autoridad de reproducción, estados parciales y antiguos, confirmación
+reducida seguida del estado completo sin reiniciar la pista,
 transferencias, fin de pista durante una desconexión, espera de estado completo,
 pausa durante la confirmación, reanudación remota y cargas tardías.
 `OnlineServiceIntegrationTest` usa la API real del laboratorio
