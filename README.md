@@ -68,8 +68,7 @@ enviar la lista en esa respuesta. La aplicación espera la confirmación del
 servidor para empezar a sonar. Acepta también la respuesta completa de
 servidores anteriores y pide sincronización si le falta la cola indicada.
 
-Las dos muestras locales siguen disponibles en el laboratorio. Las descargas
-nativas y la paridad con la PWA están pendientes.
+Las dos muestras locales siguen disponibles en el laboratorio.
 El proyecto, recursos y pruebas Android viven aquí, con un único módulo `player`.
 El código web y el servidor conservan su propio flujo de compilación.
 
@@ -149,8 +148,32 @@ Las órdenes ya enviadas conservan su identificador ante un reintento por falta
 de confirmación. Solo una acción explícita del usuario reclama el audio.
 La aplicación pide confirmación para reemplazar una cola editada a mano.
 Si la selección queda obsoleta por un cambio en otro equipo, pide elegir
-nuevamente. Quedan pendientes la edición completa de la cola, los favoritos,
-las playlists y las descargas nativas.
+nuevamente. Quedan pendientes la edición completa de la cola, los favoritos
+y las playlists.
+
+## Descargas en el teléfono
+
+Pulsa **Descargar álbum** o la flecha junto a una canción. El menú de
+Hirmos abre **Descargas**, donde puedes buscar lo guardado, comprobar
+los archivos y consultar las transferencias. Los originales se guardan
+en el almacenamiento privado de la aplicación, separados por servidor y
+cuenta. Las descargas del navegador se mantienen aparte.
+
+- **Pausar** conserva las canciones completas. **Continuar** vuelve a
+  pedir desde el principio solo los archivos pendientes. La ruta de
+  originales de Hirmos exige una transferencia completa de cada archivo.
+- Una canción puede estar en varias selecciones con una sola copia.
+  Pulsa la marca junto a una pista de un álbum descargado y elige
+  **Guardar también por separado** para conservarla al quitar el álbum.
+- **Verificar** comprueba la longitud y la huella de los archivos locales.
+  Si falta una pista o se ha dañado, puedes volver a descargarla.
+  **Quitar** solo afecta al dispositivo y pide confirmación.
+
+Android 14 y posteriores usan un trabajo de transferencia iniciado por el
+usuario. Android 10 a 13 usan un servicio de primer plano de tipo
+`dataSync`. Una descarga nunca toma el control de la reproducción.
+Cerrar el acceso pausa las transferencias y conserva los archivos.
+La reproducción sin conexión y el envío de sus escuchas siguen en desarrollo.
 
 ## Compilar
 
@@ -194,6 +217,12 @@ Las pruebas ejercitan fin natural sin Activity ni controlador UI, pantalla apaga
 recreación de pantalla, repetición, pérdida de foco, pausa por evento simulado de auriculares y
 restricción de cambios del catálogo desde controladores. La aplicación no usa
 root; esta simulación es exclusiva del emulador y no certifica hardware Bluetooth.
+
+`OriginalShelfTest` y `DownloadControllerTest` prueban almacenamiento,
+cancelación, propiedad y recuperación. `OriginalDownloadIntegrationTest`
+requiere los mismos argumentos de laboratorio que `OnlineApiIntegrationTest`.
+Compara la reanudación por rangos de Media3 con la descarga de originales
+completos mediante la API de prueba.
 
 `OnlineAccessTest` comprueba el contrato HTTP, reintentos, cancelación,
 redirecciones, renovación, caché de imágenes, navegación y cierre frente

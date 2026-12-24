@@ -1,0 +1,209 @@
+package org.hirmos.android.downloads
+
+import android.app.Application
+import android.os.SystemClock
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.hirmos.android.network.AccessRecord
+import java.io.File
+import java.util.UUID
+
+internal data class TransferProgress(val title: String, val bytes: Long, val total: Long?)
+internal data class Downloads(
+    val owner: String? = null,
+    val inventory: Inventory? = null,
+    val busy: Boolean = false,
+    val scheduled: Boolean = false,
+    val progress: TransferProgress? = null,
+    val notice: String? = null,
+) {
+    val enabled get() = inventory != null && !busy && !scheduled
+}
+
+/** A transfer can only start for a fresh, visible user action and its original access generation. */
+internal class DownloadController(
+    private val app: Application,
+    private val access: StateFlow<AccessRecord?>,
+    private val scope: CoroutineScope,
+    private val schedule: (String) -> Boolean = { TransferHost.schedule(app, it) },
+    private val cancelPending: () -> Unit = { TransferHost.cancel(app) },
+    internal val shelf: OriginalShelf = OriginalShelf(OriginalIndex.open(app),
+        File(app.noBackupFilesDir, "originals"), OriginalTransport(org.hirmos.android.BuildConfig.ALLOW_LAB_HTTP)),
+) {
+    private val mutable = MutableStateFlow(Downloads())
+    val state = mutable.asStateFlow()
+    // Transfer ticks belong only to the progress strip, never to the whole catalog.
+    val overview = state.map { it.copy(progress = null) }.distinctUntilChanged()
+    private val serial = Mutex()
+    private class Run(val access: AccessRecord, val owner: String, val token: String = UUID.randomUUID().toString()) {
+        var job: Job? = null
+    }
+    @Volatile private var run: Run? = null
+
+    init {
+        scope.launch {
+            access.collect { credential ->
+                val old = run
+                if (old != null && old.access !== credential) stop(old)
+                mutable.value = Downloads()
+                if (credential != null) {
+                    val owner = credential.ownerKey()
+                    mutable.value = Downloads(owner, busy = true)
+                    scope.launch { read(credential, owner, verify = false) }
+                }
+            }
+        }
+    }
+
+    private suspend fun read(credential: AccessRecord, owner: String, verify: Boolean) {
+        serial.withLock {
+            if (access.value !== credential) return
+            try {
+                shelf.recover(owner, verify)
+                val snapshot = withContext(Dispatchers.IO) { shelf.inventory(owner) }
+                if (access.value === credential) mutable.value = Downloads(owner, snapshot,
+                    notice = if (verify) "Comprobación terminada. " + summary(snapshot) else null)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (access.value === credential) mutable.value = Downloads(owner, notice = Problem.STORAGE.text)
+            }
+        }
+    }
+
+    fun verify() {
+        val auth = access.value ?: return
+        val before = state.value
+        if (before.busy || before.scheduled || before.owner != auth.ownerKey()) return
+        mutable.value = before.copy(busy = true)
+        scope.launch { read(auth, auth.ownerKey(), verify = true) }
+    }
+
+    fun save(owner: String, plan: SavePlan) = change(owner, true) { shelf.keep(owner, plan) }
+    fun resume(plan: Selection) = change(plan.owner, true) { shelf.resume(plan) }
+    fun remove(plan: Selection) = change(plan.owner, false) { shelf.remove(plan) }
+    fun dismiss() { mutable.value = state.value.copy(notice = null) }
+    private fun change(owner: String, download: Boolean, block: () -> Unit) {
+        val auth = access.value ?: return
+        val before = state.value
+        if (owner != auth.ownerKey() || owner != before.owner || !before.enabled) return
+        mutable.value = before.copy(busy = true, notice = null)
+        scope.launch {
+            serial.withLock {
+                if (access.value !== auth) return@withLock
+                try {
+                    val snapshot = withContext(Dispatchers.IO) {
+                        block()
+                        shelf.inventory(owner)
+                    }
+                    if (access.value !== auth) {
+                        withContext(Dispatchers.IO) { shelf.pause(owner) }
+                        return@withLock
+                    }
+                    if (!download || snapshot.songs.values.none { it.state == FileState.QUEUED }) {
+                        mutable.value = Downloads(owner, snapshot, notice = when {
+                            !download -> "Selección retirada del dispositivo."
+                            snapshot.songs.values.any { it.retryAt > System.currentTimeMillis() } ->
+                                "Espera a que termine la pausa del servidor para reintentar."
+                            else -> "Guardado en Descargas."
+                        })
+                        return@withLock
+                    }
+                    val entry = Run(auth, owner)
+                    run = entry
+                    mutable.value = Downloads(owner, snapshot, scheduled = true)
+                    if (!runCatching { schedule(entry.token) }.getOrDefault(false)) {
+                        run = null
+                        finish(entry, "Android no pudo iniciar la descarga. Usa Continuar en Descargas.")
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) {
+                    if (access.value === auth) mutable.value = before.copy(notice = "No se pudo actualizar Descargas. Comprueba los archivos.")
+                }
+            }
+        }
+    }
+
+    private fun valid(entry: Run) = run === entry && access.value === entry.access
+    private fun summary(inventory: Inventory) =
+        if (inventory.ready == 1) "1 canción guardada en el dispositivo." else "${inventory.ready} canciones guardadas en el dispositivo."
+
+    private suspend fun finish(entry: Run, message: String?) {
+        try {
+            val snapshot = withContext(Dispatchers.IO) {
+                shelf.pause(entry.owner)
+                shelf.inventory(entry.owner)
+            }
+            if (access.value === entry.access) mutable.value = Downloads(entry.owner, snapshot, notice = message)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) {
+            if (access.value === entry.access) mutable.value = Downloads(entry.owner, notice = Problem.STORAGE.text)
+        }
+    }
+
+    /** Called on the main thread by exactly one Android host. No durable credential in JobInfo. */
+    fun execute(token: String, notify: (TransferProgress) -> Unit, done: () -> Unit): Boolean {
+        val entry = run?.takeIf { it.token == token && it.job == null && valid(it) } ?: return false
+        val progress = MutableStateFlow<TransferProgress?>(null)
+        entry.job = scope.launch(start = CoroutineStart.LAZY) {
+            val update = launch {
+                progress.filterNotNull().collect {
+                    if (valid(entry)) {
+                        mutable.value = state.value.copy(progress = it)
+                        runCatching { notify(it) }
+                        // Conflate ticks across the whole batch, including very short files.
+                        delay(250)
+                    }
+                }
+            }
+            var error: String? = null
+            try {
+                serial.withLock {
+                    var refreshed = SystemClock.elapsedRealtime()
+                    while (valid(entry) && shelf.next(entry.access, { valid(entry) }) { row, bytes, total ->
+                        progress.value = TransferProgress(row.title, bytes, total)
+                    }) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - refreshed >= 1500) {
+                            val inventory = withContext(Dispatchers.IO) { shelf.inventory(entry.owner) }
+                            if (valid(entry)) mutable.value = state.value.copy(inventory = inventory)
+                            refreshed = now
+                        }
+                    }
+                }
+            } catch (_: CancellationException) { error = "Descarga pausada. Se conservan las canciones completas." }
+            catch (e: TransferFailure) { error = e.problem.text }
+            catch (_: Exception) { error = Problem.STORAGE.text }
+            finally {
+                update.cancel()
+                withContext(NonCancellable) {
+                    serial.withLock {
+                        if (run === entry) {
+                            run = null
+                            finish(entry, error)
+                        }
+                    }
+                    done()
+                }
+            }
+        }
+        entry.job!!.start()
+        return true
+    }
+
+    fun pause(token: String? = null) {
+        val entry = run ?: return
+        if (token == null || token == entry.token) stop(entry)
+    }
+
+    private fun stop(entry: Run) {
+        if (run !== entry) return
+        run = null
+        if (entry.job == null) runCatching { cancelPending() }
+        entry.job?.cancel()
+        scope.launch {
+            serial.withLock { finish(entry, "Descarga pausada. Se conservan las canciones completas.") }
+        }
+    }
+}

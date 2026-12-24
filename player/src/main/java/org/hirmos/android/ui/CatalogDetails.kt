@@ -121,6 +121,7 @@ internal fun LazyListScope.albumDetail(detail: Detail.Album, actions: CatalogAct
             GenreLabels(album.genres)
         }
         AlbumButtons(album, actions)
+        AlbumDownload(album)
         HorizontalDivider(color = Line)
     }
     trackList(album.tracks, actions, "album", album.id, detail.focus)

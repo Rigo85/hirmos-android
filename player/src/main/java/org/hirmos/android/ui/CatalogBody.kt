@@ -20,7 +20,8 @@ import org.hirmos.android.network.*
 
 @Composable
 internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats: LibraryStats?,
-    playing: CatalogPlayback, controls: CatalogControls, available: Boolean, remaining: Long, modifier: Modifier) {
+    playing: CatalogPlayback, controls: CatalogControls, available: Boolean, remaining: Long, modifier: Modifier,
+    saved: Boolean = false) {
     val lists = LibrarySection.entries.associateWith { section ->
         key(section, section == LibrarySection.ARTISTS && state.withAlbums) { rememberLazyListState() }
     }
@@ -40,6 +41,10 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
     }
     LaunchedEffect(state.message) { if (state.message != null) list.scrollToItem(0) }
     val actions = remember(available, playing, controls, repository) { CatalogActions(repository, available, playing, controls) }
+    if (saved) {
+        DownloadScreen(modifier)
+        return
+    }
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val width = maxWidth.coerceAtMost(1100.dp)
         val fontScale = LocalDensity.current.fontScale

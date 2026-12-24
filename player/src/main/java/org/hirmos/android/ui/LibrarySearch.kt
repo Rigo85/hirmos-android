@@ -131,6 +131,7 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
                 track.versionLabel?.let { Text(it, color = Amber, fontSize = 12.sp) }
             }
             if (!wideText) Text(time(track.durationMs), color = Muted, fontSize = 12.sp)
+            TrackDownload(track)
         }
         HorizontalDivider(color = Line)
     }

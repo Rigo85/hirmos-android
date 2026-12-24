@@ -25,6 +25,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -34,6 +35,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.util.UnstableApi
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.hirmos.android.HirmosApplication
+import org.hirmos.android.downloads.*
 import org.hirmos.android.network.*
 import org.hirmos.android.online.OnlinePlaybackState
 
@@ -48,7 +52,7 @@ private val Home = outline("Home") {
     moveTo(5f, 10f); lineTo(5f, 20f); lineTo(10f, 20f); lineTo(10f, 14f)
     lineTo(14f, 14f); lineTo(14f, 20f); lineTo(19f, 20f); lineTo(19f, 10f)
 }
-private val Search = outline("Search") {
+internal val Search = outline("Search") {
     moveTo(17f, 10f); arcToRelative(7f, 7f, 0f, true, true, -14f, 0f)
     arcToRelative(7f, 7f, 0f, true, true, 14f, 0f)
     moveTo(15f, 15f); lineTo(21f, 21f)
@@ -78,8 +82,28 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     val query = remember { TextFieldState(state.results?.term.orEmpty()) }
     var logout by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    val downloads = (LocalContext.current.applicationContext as HirmosApplication).downloads
+    val account = state.account ?: return
+    val owner = remember(state.server, account.id) { ownerKey(state.server, account.id) }
+    val overview by downloads.overview.collectAsStateWithLifecycle(Downloads())
+    val local = overview.takeIf { it.owner == owner } ?: Downloads(owner, busy = true)
+    var saved by rememberSaveable { mutableStateOf(false) }
+    var focusSearch by remember { mutableStateOf(false) }
+    LaunchedEffect(saved, focusSearch) {
+        if (!saved && focusSearch) {
+            field.requestFocus()
+            focusSearch = false
+        }
+    }
+    val showSaved = {
+        focus.clearFocus()
+        keyboard?.hide()
+        menu = false
+        saved = true
+    }
+    val downloadActions = DownloadActions(downloads, owner, local, showSaved)
     val available = !state.busy && remaining == 0L
-    val goBack = { focus.clearFocus(); if (!repository.back()) back() }
+    val goBack = { focus.clearFocus(); if (saved) saved = false else if (!repository.back()) back() }
     BackHandler(onBack = goBack)
     LaunchedEffect(state.destination, state.section, state.loaded, state.busy, state.message, available) {
         if (available && !state.loaded && state.detail == null && state.message == null) repository.loadPage()
@@ -107,13 +131,14 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     ) }
     val playing = CatalogPlayback(now?.track, now?.status == "playing", playback.connected && !playback.controlsBusy,
         localTrack ?: preview, playback.ownsAudio, playback.hasPlayer, playback.canToggle)
-    CompositionLocalProvider(LocalArtwork provides art, LocalCatalogRevision provides state.catalogRevision) {
+    CompositionLocalProvider(LocalArtwork provides art, LocalCatalogRevision provides state.catalogRevision,
+        LocalDownloads provides downloadActions) {
         Scaffold(containerColor = Background, topBar = {
             Column(Modifier.fillMaxWidth().statusBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
                 Row(Modifier.fillMaxWidth().padding(start = 2.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Box {
-                        val canReturn = state.detail != null || state.destination == Destination.SEARCH && state.results != null
+                        val canReturn = saved || state.detail != null || state.destination == Destination.SEARCH && state.results != null
                         IconButton(modifier = Modifier.focusRequester(headerButton),
                             onClick = { if (canReturn) goBack() else menu = true }) {
                             if (canReturn) Icon(Back, "Volver", tint = TextColor)
@@ -122,17 +147,21 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = SurfaceRaised) {
                             Column(Modifier.widthIn(max = 264.dp).padding(horizontal = 16.dp, vertical = 10.dp)) {
                                 Eyebrow("MI CUENTA")
-                                Text(state.account?.name.orEmpty(), fontWeight = FontWeight.Bold)
+                                Text(account.name, fontWeight = FontWeight.Bold)
                                 Text(state.server, color = Muted, fontSize = 12.sp)
                             }
                             HorizontalDivider(color = Line)
+                            DropdownMenuItem(text = { Text("Descargas") }, onClick = showSaved)
                             DropdownMenuItem(text = { Text("Actualizar") }, enabled = available && state.destination != Destination.SEARCH,
                                 onClick = { menu = false; repository.loadPage(refresh = true) })
                             DropdownMenuItem(text = { Text("Muestras") }, onClick = { menu = false; samples() })
                             DropdownMenuItem(text = { Text("Cerrar acceso") }, enabled = !state.busy, onClick = { menu = false; logout = true })
                         }
                     }
-                    LibrarySearch(query, field, available) {
+                    if (saved) {
+                        Text("Descargas", fontSize = 21.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        TextButton(enabled = !local.busy && !local.scheduled, onClick = downloads::verify) { Text("Verificar") }
+                    } else LibrarySearch(query, field, available) {
                         if (query.text.toString() != it) query.setTextAndPlaceCursorAtEnd(it)
                         submitted++
                         repository.search(it)
@@ -140,8 +169,9 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                 }
                 Box(Modifier.fillMaxWidth().height(2.dp)) {
                     HorizontalDivider(color = Line)
-                    if (state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
+                    if (if (saved) local.busy else state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
                 }
+                if (!saved && local.scheduled) TransferStrip(downloadActions)
             }
         }, bottomBar = {
             Column(Modifier.background(SurfaceColor).navigationBarsPadding()
@@ -151,12 +181,13 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     fun open(destination: Destination) {
                         focus.clearFocus()
+                        saved = false
                         repository.navigate(destination)
-                        if (destination == Destination.SEARCH) field.requestFocus()
+                        focusSearch = destination == Destination.SEARCH
                     }
-                    NavItem("Inicio", Home, state.destination == Destination.HOME) { open(Destination.HOME) }
-                    NavItem("Buscar", Search, state.destination == Destination.SEARCH) { open(Destination.SEARCH) }
-                    NavItem("Biblioteca", Library, state.destination == Destination.LIBRARY, weight = 1.24f) { open(Destination.LIBRARY) }
+                    NavItem("Inicio", Home, !saved && state.destination == Destination.HOME) { open(Destination.HOME) }
+                    NavItem("Buscar", Search, !saved && state.destination == Destination.SEARCH) { open(Destination.SEARCH) }
+                    NavItem("Biblioteca", Library, !saved && state.destination == Destination.LIBRARY, weight = 1.24f) { open(Destination.LIBRARY) }
                     if (playback.active) NavItem("Cola", QueueIcon, panel == ListeningPanel.QUEUE) {
                         focus.clearFocus()
                         keyboard?.hide()
@@ -166,10 +197,10 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
             }
         }) { padding ->
             CatalogBody(state, repository, stats, playing, controls, available, remaining,
-                Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding())
+                Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(), saved)
         }
         if (logout) AlertDialog(onDismissRequest = { logout = false }, containerColor = SurfaceColor,
-            title = { Text("Cerrar acceso online") }, text = { Text("Se detendrá el audio online de este dispositivo. Tu cola permanece en el servidor.") },
+            title = { Text("Cerrar acceso online") }, text = { Text("Se pausarán las descargas y se detendrá el audio online de este dispositivo. Los archivos guardados se conservan y tu cola permanece en el servidor.") },
             confirmButton = { TextButton(onClick = { logout = false; repository.logout() }) { Text("Cerrar acceso") } },
             dismissButton = { TextButton(onClick = { logout = false }) { Text("Cancelar") } })
     }
