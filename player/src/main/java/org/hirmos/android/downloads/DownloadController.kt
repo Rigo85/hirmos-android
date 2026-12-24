@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.hirmos.android.network.AccessRecord
+import org.hirmos.android.network.OnlineFailure
 import java.io.File
 import java.util.UUID
 
@@ -18,6 +19,8 @@ internal data class Downloads(
     val scheduled: Boolean = false,
     val progress: TransferProgress? = null,
     val notice: String? = null,
+    val preparing: Boolean = false,
+    val assetNote: String? = null,
 ) {
     val enabled get() = inventory != null && !busy && !scheduled
 }
@@ -31,13 +34,15 @@ internal class DownloadController(
     private val cancelPending: () -> Unit = { TransferHost.cancel(app) },
     internal val shelf: OriginalShelf = OriginalShelf(OriginalIndex.open(app),
         File(app.noBackupFilesDir, "originals"), OriginalTransport(org.hirmos.android.BuildConfig.ALLOW_LAB_HTTP)),
+    private val assets: AssetReader? = null,
 ) {
     private val mutable = MutableStateFlow(Downloads())
     val state = mutable.asStateFlow()
     // Transfer ticks belong only to the progress strip, never to the whole catalog.
     val overview = state.map { it.copy(progress = null) }.distinctUntilChanged()
     private val serial = Mutex()
-    private class Run(val access: AccessRecord, val owner: String, val token: String = UUID.randomUUID().toString()) {
+    private class Run(val access: AccessRecord, val owner: String, val files: List<String>,
+        val token: String = UUID.randomUUID().toString()) {
         var job: Job? = null
     }
     @Volatile private var run: Run? = null
@@ -45,6 +50,7 @@ internal class DownloadController(
     init {
         scope.launch {
             access.collect { credential ->
+                cancelAssets()
                 val old = run
                 if (old != null && old.access !== credential) stop(old)
                 mutable.value = Downloads()
@@ -72,11 +78,75 @@ internal class DownloadController(
         }
     }
 
+    // Attachments are optional, sequential work. They cannot own a download slot or block audio.
+    private val preparing = Mutex()
+    private val retry = mutableMapOf<String, Long>()
+    private var preparation: Job? = null
+
+    fun cancelAssets() {
+        preparation?.cancel()
+        preparation = null
+        if (state.value.preparing) mutable.value = state.value.copy(preparing = false)
+    }
+
+    fun prepareAll() {
+        val inventory = state.value.inventory ?: return
+        prepare(inventory.songs.values.filter { it.ready }, manual = true)
+    }
+
+    private fun prepare(files: List<Original>, manual: Boolean) {
+        val fetch = assets ?: return
+        val current = state.value
+        val auth = access.value ?: return
+        val owner = auth.ownerKey()
+        if (files.isEmpty() || !current.enabled || current.owner != owner || current.preparing) return
+        val expired = "Renueva el acceso para terminar de preparar las portadas y letras."
+        if (auth.session.expiresAt <= System.currentTimeMillis()) {
+            mutable.value = current.copy(assetNote = expired)
+            return
+        }
+        if ((retry[owner] ?: 0L) > SystemClock.elapsedRealtime()) {
+            if (manual) mutable.value = current.copy(assetNote = "Espera un momento para volver a preparar las portadas y letras.")
+            return
+        }
+        mutable.value = current.copy(preparing = true, assetNote = null)
+        val task = scope.launch(start = CoroutineStart.LAZY) {
+            val job = currentCoroutineContext().job
+            var note: String? = if (manual) "Se revisaron las portadas y letras disponibles." else null
+            try {
+                preparing.withLock {
+                    val valid = { job.isActive && access.value === auth && auth.session.expiresAt > System.currentTimeMillis() }
+                    for (row in files) {
+                        if (!valid()) { note = expired; break }
+                        shelf.assets.prepare(auth, row, fetch, valid)
+                    }
+                    if (!valid()) note = expired
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (failure: Exception) {
+                if (access.value === auth) {
+                    val cooldown = (failure as? OnlineFailure)?.retryAfterMs ?: 0
+                    retry[owner] = SystemClock.elapsedRealtime() + maxOf(cooldown, 15_000)
+                    note = if (failure is OnlineFailure && failure.kind == OnlineFailure.Kind.SESSION) expired
+                        else "Algunas portadas o letras quedaron pendientes. Puedes volver a prepararlas aquí."
+                }
+            } finally {
+                if (preparation === job) {
+                    preparation = null
+                    if (access.value === auth) mutable.value = state.value.copy(preparing = false, assetNote = note)
+                }
+            }
+        }
+        preparation = task
+        task.start()
+    }
+
     fun verify() {
         val auth = access.value ?: return
         val before = state.value
         if (before.busy || before.scheduled || before.owner != auth.ownerKey()) return
-        mutable.value = before.copy(busy = true)
+        cancelAssets()
+        mutable.value = state.value.copy(busy = true)
         scope.launch { read(auth, auth.ownerKey(), verify = true) }
     }
 
@@ -88,7 +158,8 @@ internal class DownloadController(
         val auth = access.value ?: return
         val before = state.value
         if (owner != auth.ownerKey() || owner != before.owner || !before.enabled) return
-        mutable.value = before.copy(busy = true, notice = null)
+        cancelAssets()
+        mutable.value = state.value.copy(busy = true, notice = null, assetNote = null)
         scope.launch {
             serial.withLock {
                 if (access.value !== auth) return@withLock
@@ -110,7 +181,7 @@ internal class DownloadController(
                         })
                         return@withLock
                     }
-                    val entry = Run(auth, owner)
+                    val entry = Run(auth, owner, snapshot.songs.values.filter { it.state == FileState.QUEUED }.map { it.ref })
                     run = entry
                     mutable.value = Downloads(owner, snapshot, scheduled = true)
                     if (!runCatching { schedule(entry.token) }.getOrDefault(false)) {
@@ -119,7 +190,8 @@ internal class DownloadController(
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) {
-                    if (access.value === auth) mutable.value = before.copy(notice = "No se pudo actualizar Descargas. Comprueba los archivos.")
+                    if (access.value === auth) mutable.value = before.copy(preparing = false,
+                        notice = "No se pudo actualizar Descargas. Comprueba los archivos.")
                 }
             }
         }
@@ -182,6 +254,9 @@ internal class DownloadController(
                         if (run === entry) {
                             run = null
                             finish(entry, error)
+                            val items = state.value.inventory
+                            if (error == null && access.value === entry.access && items?.owner == entry.owner)
+                                prepare(entry.files.mapNotNull { items.songs[it]?.takeIf { file -> file.ready } }, manual = false)
                         }
                     }
                     done()
@@ -193,12 +268,15 @@ internal class DownloadController(
     }
 
     fun pause(token: String? = null) {
+        if (token == null) cancelAssets()
         val entry = run ?: return
         if (token == null || token == entry.token) stop(entry)
     }
 
     /** Called after revoking the in-memory credential. Wait until the writer has actually stopped. */
     suspend fun quiesce() {
+        cancelAssets()
+        preparing.withLock { }
         val active = run
         if (active != null) {
             stop(active)

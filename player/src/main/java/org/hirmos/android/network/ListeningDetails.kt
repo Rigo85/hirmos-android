@@ -7,6 +7,13 @@ data class LyricLine(val text: String, val startMs: Long?, val words: List<Lyric
 
 /** Same time convention as the web client. Preserve display order including untimed lines. */
 class Lyrics(val lines: List<LyricLine>, val synced: Boolean, val adjustmentMs: Long, val temporary: Boolean) {
+    internal val quality get() = when {
+        lines.none { it.text.isNotBlank() } -> 0
+        !synced -> 1
+        lines.any { it.startMs != null && it.text.isNotBlank() && it.words.isNotEmpty() &&
+            it.words.joinToString("") { word -> word.text } == it.text } -> 3
+        else -> 2
+    }
     private val timeline = if (!synced) emptyList() else lines.mapIndexedNotNull { index, line ->
         line.startMs?.let { it to index }
     }.sortedBy { it.first }
@@ -27,13 +34,14 @@ class Lyrics(val lines: List<LyricLine>, val synced: Boolean, val adjustmentMs: 
     } else null
 
     companion object {
-        fun parse(json: JSONObject): Lyrics {
+        fun parse(json: JSONObject, bestTiming: Boolean = false): Lyrics {
             val offset = json.getLong("adjustmentMs").also { require(it in -30_000..30_000) }
             val docs = json.getJSONArray("lyrics")
             val availability = json.getString("availability")
             require(availability in setOf("available", "not_found", "temporarily_unavailable"))
             require(docs.length() <= 32)
             var first: List<LyricLine>? = null
+            var best: Lyrics? = null
             for (i in 0 until docs.length()) {
                 val doc = docs.getJSONObject(i)
                 val rows = doc.getJSONArray("lines")
@@ -48,10 +56,17 @@ class Lyrics(val lines: List<LyricLine>, val synced: Boolean, val adjustmentMs: 
                     }
                     LyricLine(row.getString("text"), row.timing("startMs"), parts)
                 }
-                if (doc.getBoolean("synced") && lines.any { it.startMs != null }) return Lyrics(lines, true, offset, false)
+                val synced = doc.getBoolean("synced") && lines.any { it.startMs != null }
+                if (bestTiming) {
+                    val candidate = Lyrics(lines, synced, offset, false)
+                    if (candidate.quality > (best?.quality ?: 0)) best = candidate
+                    if (candidate.quality == 3) return candidate
+                    continue
+                }
+                if (synced) return Lyrics(lines, true, offset, false)
                 if (first == null) first = lines
             }
-            return Lyrics(first.orEmpty(), false, offset, availability != "not_found" && first == null)
+            return best ?: Lyrics(first.orEmpty(), false, offset, availability != "not_found" && first == null)
         }
         private fun JSONObject.timing(name: String) = if (isNull(name)) null else getLong(name).also { require(it in 0..86_400_000) }
     }

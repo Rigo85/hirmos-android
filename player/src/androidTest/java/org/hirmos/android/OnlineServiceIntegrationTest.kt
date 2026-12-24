@@ -167,7 +167,7 @@ class OnlineServiceIntegrationTest {
                 val live = app.onlinePlayback.state.value
                 app.offline.state.value.phase == LocalPhase.STANDARD && live.connected && !live.ownsAudio &&
                     !live.playing && !live.busy && live.snapshot?.owner == otherId &&
-                    live.snapshot?.queueRevision == renderer.queueRevision && live.snapshot?.anchor?.epoch == renderer.anchor.epoch
+                    live.snapshot.queueRevision == renderer.queueRevision && live.snapshot.anchor.epoch == renderer.anchor.epoch
             }
             command(controller, PlaybackService.ONLINE_CLAIM)
             await("Explicit return to Android") { app.onlinePlayback.state.value.ownsAudio && app.onlinePlayback.state.value.playing && !app.onlinePlayback.state.value.busy }
@@ -226,7 +226,7 @@ class OnlineServiceIntegrationTest {
             command(controller, PlaybackService.FINISH_RETURN)
             await("No implicit claim or playback on reconnect") {
                 val live = app.onlinePlayback.state.value
-                live.connected && live.snapshot?.queue == held.queue && live.snapshot?.owner == null &&
+                live.connected && live.snapshot?.queue == held.queue && live.snapshot.owner == null &&
                     !live.ownsAudio && !live.playing && !pausedController.isPlaying
             }
         } finally {

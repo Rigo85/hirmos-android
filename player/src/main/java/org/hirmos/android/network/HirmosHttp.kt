@@ -9,6 +9,10 @@ import org.json.JSONObject
 import org.hirmos.android.offline.BatchAck
 import org.hirmos.android.offline.Heard
 import org.hirmos.android.offline.encodeReports
+import org.hirmos.android.downloads.DownloadAsset
+import org.hirmos.android.downloads.Original
+import org.hirmos.android.downloads.ownerKey
+import org.hirmos.android.downloads.referencePattern
 import java.io.IOException
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -158,7 +162,33 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
         OnlineJson.track(json).also { require(it.id == id) }
     }
     private fun address(access: AccessRecord) = ServerAddress.parse(access.server, allowLabHttp)
-    private data class Result(val text: String = "", val cookies: List<Cookie> = emptyList(), val image: ArtworkReply? = null)
+    private data class Result(val text: String = "", val cookies: List<Cookie> = emptyList(),
+        val image: ArtworkReply? = null, val bytes: ByteArray? = null)
+
+    internal suspend fun downloadAsset(access: AccessRecord, row: Original, part: DownloadAsset): ByteArray? = parse {
+        require(access.ownerKey() == row.owner && row.ready && referencePattern.matches(row.ref))
+        val cover = part == DownloadAsset.COVER
+        val path = if (cover) {
+            val art = ArtworkRef.parse(row.cover)?.takeUnless { it.portrait } ?: return@parse null
+            art.path
+        } else listOf("api", "music", "tracks", row.ref, "lyrics")
+        val response = request(address(access), if (cover) "offline_cover" else "offline_lyrics", "GET", path, access,
+            query = if (cover) mapOf("size" to "640") else emptyMap(), asset = part)
+        response.bytes
+    }
+
+    private fun assetBytes(response: Response, accountId: String, asset: DownloadAsset): Result {
+        if (response.header("x-hirmos-account-id") != accountId) throw OnlineFailure(OnlineFailure.Kind.ACCOUNT_CHANGED)
+        if (response.code == 404) return Result()
+        val mime = response.body.contentType()
+        val expected = when (asset) {
+            DownloadAsset.COVER -> mime?.type == "image" && mime.subtype in setOf("jpeg", "png", "webp", "avif", "gif")
+            DownloadAsset.LYRICS -> mime?.type == "application" && mime.subtype == "json"
+        }
+        if (!expected || response.code != 200 || response.body.contentLength() > asset.limit ||
+            response.body.source().request(asset.limit + 1L)) throw OnlineFailure(OnlineFailure.Kind.RESPONSE)
+        return Result(bytes = response.body.source().readByteArray())
+    }
 
     private fun image(response: Response, accountId: String, size: Int): Result {
         if (response.header("x-hirmos-account-id") != accountId)
@@ -177,11 +207,13 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
 
     private suspend fun request(server: ServerAddress, operation: String, method: String, path: List<String>,
         access: AccessRecord? = null, body: JSONObject? = null, query: Map<String, String> = emptyMap(),
-        imageSize: Int? = null, tag: String? = null): Result {
+        imageSize: Int? = null, tag: String? = null, asset: DownloadAsset? = null): Result {
         val url = server.path(*path.toTypedArray()).newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
-        val accept = if (imageSize != null) "image/webp,image/jpeg,image/png,image/avif,image/gif" else "application/json"
+        val accept = if (imageSize != null || asset == DownloadAsset.COVER)
+            "image/webp,image/jpeg,image/png,image/avif,image/gif" else "application/json"
         val builder = Request.Builder().url(url).header("Accept", accept).header("User-Agent", "Hirmos-Android-Lab")
         if (operation == "offline") builder.header("x-hirmos-account-id", requireNotNull(access).session.account.id)
+        if (asset != null) builder.header("Cache-Control", "no-store")
         if (tag != null) builder.header("If-None-Match", tag)
         if (access != null) {
             require(access.server == server.origin)
@@ -201,6 +233,9 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
                     try {
                         client.newCall(request).await().use { response ->
                             outcome = response.code.toString()
+                            if (asset != null && (response.isSuccessful || response.code == 404)) {
+                                return@withTimeout assetBytes(response, requireNotNull(access).session.account.id, asset)
+                            }
                             if (imageSize != null && (response.isSuccessful || response.code == 304 || response.code == 404)) {
                                 return@withTimeout image(response, requireNotNull(access).session.account.id, imageSize)
                             }

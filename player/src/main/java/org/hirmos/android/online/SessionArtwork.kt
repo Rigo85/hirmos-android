@@ -34,7 +34,7 @@ internal class SessionArtwork(private val scope: CoroutineScope, private val fal
         target.job = scope.launch {
             val encoded = withContext(Dispatchers.Default) {
                 val cover = optional {
-                    ref?.takeUnless { it.portrait }?.let { pool.load(ArtworkKey(it, SIZE)) }?.encodeCover()
+                    ref?.takeUnless { it.portrait }?.let { pool.load(ArtworkKey(it, SIZE)) }?.let { encode(it) }
                 }
                 cover ?: optional { fallback() }
             }
@@ -50,14 +50,15 @@ internal class SessionArtwork(private val scope: CoroutineScope, private val fal
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { null }
 
-    private fun Bitmap.encodeCover(): ByteArray? {
-        val max = maxOf(width, height)
-        val image = if (max <= SIZE) this else scale(
-            (width * SIZE / max).coerceAtLeast(1), (height * SIZE / max).coerceAtLeast(1), true)
-        val buffer = ByteArrayOutputStream()
-        if (!image.compress(Bitmap.CompressFormat.JPEG, 86, buffer) || buffer.size() !in 1..128 * 1024) return null
-        return buffer.toByteArray()
+    companion object {
+        private const val SIZE = 320
+        fun encode(bitmap: Bitmap): ByteArray? = with(bitmap) {
+            val max = maxOf(width, height)
+            val image = if (max <= SIZE) this else scale(
+                (width * SIZE / max).coerceAtLeast(1), (height * SIZE / max).coerceAtLeast(1), true)
+            val buffer = ByteArrayOutputStream()
+            if (!image.compress(Bitmap.CompressFormat.JPEG, 86, buffer) || buffer.size() !in 1..128 * 1024) null
+            else buffer.toByteArray()
+        }
     }
-
-    private companion object { const val SIZE = 320 }
 }

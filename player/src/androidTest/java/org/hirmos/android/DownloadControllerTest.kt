@@ -43,8 +43,10 @@ class DownloadControllerTest {
             if (blocked) awaitCancellation()
             Received(9, MessageDigest.getInstance("SHA-256").digest(payload).hexDigest(), "audio/flac")
         })
+        var assets: AssetReader? = null
         val control = DownloadController(app, auth, CoroutineScope(job + Dispatchers.Main.immediate),
-            { requests.add(it); accepted }, { unscheduled++ }, shelf)
+            { requests.add(it); accepted }, { unscheduled++ }, shelf,
+            AssetReader { access, row, part -> assets?.load(access, row, part) })
         suspend fun idle(id: String = owner) = control.state.first { it.enabled && it.owner == id }
         suspend fun scheduled() = control.state.first { it.scheduled }
         fun start(token: String, signal: CompletableDeferred<Unit>) =
@@ -62,6 +64,58 @@ class DownloadControllerTest {
                 }
             }
         } finally { db.close(); root.deleteRecursively() }
+    }
+
+    @Test fun newAudioAndAccountChangesAlwaysPreemptOptionalPreparation() = test {
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        var started = 0
+        var cancelled = 0
+        assets = AssetReader { _, _, _ ->
+            if (++started == 1) first.complete(Unit) else second.complete(Unit)
+            try { awaitCancellation() } finally { cancelled++ }
+        }
+        control.save(owner, plan)
+        scheduled()
+        val one = CompletableDeferred<Unit>()
+        assertTrue(start(requests.single(), one))
+        first.await()
+        one.await()
+        assertTrue(idle().preparing)
+        control.save(owner, SavePlan.track(track.copy(id = "ref-b")))
+        scheduled()
+        val two = CompletableDeferred<Unit>()
+        assertTrue(start(requests.last(), two))
+        second.await()
+        two.await()
+        assertEquals(1, cancelled)
+        assertEquals(2, idle().inventory!!.ready)
+        auth.value = null
+        control.state.first { it.owner == null }
+        control.quiesce()
+        assertEquals(2, cancelled)
+        auth.value = access
+        assertEquals(2, idle().inventory!!.ready)
+        assertEquals(2, started)
+        assertEquals(2, reads)
+    }
+
+    @Test fun optionalFailureStopsTheBatchWithoutTouchingOriginalsOrRetryingDuringCooldown() = test {
+        var attempts = 0
+        assets = AssetReader { _, _, _ -> attempts++; throw OnlineFailure(OnlineFailure.Kind.RATE_LIMIT, 120_000) }
+        control.save(owner, SavePlan("album:demo", "Demo", "Test", listOf(track, track.copy(id = "ref-b"))))
+        scheduled()
+        val done = CompletableDeferred<Unit>()
+        assertTrue(start(requests.single(), done))
+        done.await()
+        val state = control.state.first { it.enabled && it.assetNote != null && !it.preparing }
+        assertEquals(2, state.inventory!!.ready)
+        assertEquals(2, reads)
+        assertEquals(1, attempts)
+        control.prepareAll()
+        assertTrue(control.state.value.assetNote!!.startsWith("Espera"))
+        assertEquals(1, attempts)
+        assertEquals(1, requests.size)
     }
 
     @Test fun rejectedJobIsPausedAndAnOldTokenCannotStartItsReplacement() = test {

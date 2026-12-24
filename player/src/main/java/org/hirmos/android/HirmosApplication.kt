@@ -4,6 +4,7 @@ import android.app.Application
 import org.hirmos.android.data.CheckpointRepository
 import org.hirmos.android.data.KeystoreAccessStore
 import org.hirmos.android.downloads.DownloadController
+import org.hirmos.android.downloads.AssetReader
 import org.hirmos.android.offline.*
 import org.hirmos.android.network.HirmosHttp
 import org.hirmos.android.network.OnlineRepository
@@ -16,7 +17,8 @@ class HirmosApplication : Application() {
     private val http by lazy { HirmosHttp(BuildConfig.ALLOW_LAB_HTTP) }
     val online by lazy { OnlineRepository(http,
         KeystoreAccessStore(this), onlineScope, BuildConfig.ALLOW_LAB_HTTP) }
-    internal val downloads by lazy { DownloadController(this, online.authenticatedAccess, onlineScope) }
+    internal val downloads by lazy { DownloadController(this, online.authenticatedAccess, onlineScope,
+        assets = AssetReader(http::downloadAsset)) }
     internal val ledger by lazy { ListeningStore(OfflineLedger.open(this)) }
     internal val offline = OfflineSession()
     private val delivery by lazy { ListenDelivery(ledger, http::offline) }

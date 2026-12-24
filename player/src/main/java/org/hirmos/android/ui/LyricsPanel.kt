@@ -64,7 +64,7 @@ internal fun LyricsPanel(track: String?, positionMs: Long, repository: OnlineRep
 }
 
 @Composable
-private fun LyricLines(doc: Lyrics, positionMs: Long, seek: ((Long) -> Unit)?) {
+internal fun LyricLines(doc: Lyrics, positionMs: Long, seek: ((Long) -> Unit)?) {
     val list = rememberLazyListState()
     val dragging by list.interactionSource.collectIsDraggedAsState()
     var follow by remember { mutableStateOf(true) }

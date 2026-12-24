@@ -110,6 +110,15 @@ internal fun DownloadScreen(modifier: Modifier) {
                         }
                     }
                     ReportNote(actions.owner)
+                    if (view == DownloadView.SAVES && inventory != null && inventory.ready > 0) {
+                        if (state.preparing) Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Preparando portadas y letras…", color = Muted, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = actions.controller::cancelAssets) { Text("Detener") }
+                        } else TextButton(onClick = actions.controller::prepareAll, enabled = state.enabled) {
+                            Text("Preparar portadas y letras")
+                        }
+                        state.assetNote?.let { Text(it, color = Muted, fontSize = 14.sp) }
+                    }
                     if (inventory == null && !state.busy)
                         TextButton(onClick = actions.controller::verify) { Text("Volver a leer los archivos") }
                     if (inventory != null && inventory.selections.isEmpty()) {

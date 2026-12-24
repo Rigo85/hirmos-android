@@ -1,6 +1,10 @@
 package org.hirmos.android.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -24,6 +28,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import org.hirmos.android.network.Lyrics
 import org.hirmos.android.HirmosApplication
 import org.hirmos.android.downloads.Original
 import org.hirmos.android.offline.LocalPhase
@@ -211,8 +218,73 @@ private fun LocalSong(track: Original, selected: Boolean, playing: Boolean, choo
 }
 
 @Composable
-private fun OfflineCover(track: Original, modifier: Modifier) {
-    AlbumArtwork(modifier)
+private fun OfflineCover(track: Original, modifier: Modifier, size: Int = 128) {
+    val assets = (LocalContext.current.applicationContext as HirmosApplication).downloads.shelf.assets
+    key(track.owner, track.fileId, size) {
+        val art by produceState<android.graphics.Bitmap?>(null) {
+            value = try { assets.cover(track, size) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+        }
+        val bitmap = art
+        if (bitmap == null) AlbumArtwork(modifier)
+        else Image(bitmap.asImageBitmap(), "Portada de " + track.album,
+            modifier.clip(MaterialTheme.shapes.small), contentScale = ContentScale.Crop)
+    }
+}
+
+@Composable
+internal fun SavedLyricsPanel(track: Original, positionMs: Long, seek: (Long) -> Unit) {
+    val assets = (LocalContext.current.applicationContext as HirmosApplication).downloads.shelf.assets
+    key(track.owner, track.fileId) {
+        var doc by remember { mutableStateOf<Lyrics?>(null) }
+        var error by remember { mutableStateOf<String?>(null) }
+        var saving by remember { mutableStateOf(false) }
+        var attempt by remember { mutableIntStateOf(0) }
+        var ready by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+        LaunchedEffect(attempt) {
+            ready = false
+            error = null
+            try { doc = assets.lyrics(track) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { error = "No pudimos leer la letra guardada." }
+            ready = true
+        }
+        val current = doc
+        when {
+            !ready -> PanelNotice("Cargando letra…")
+            current == null && error != null -> PanelNotice(error.orEmpty()) { attempt++ }
+            current == null -> PanelNotice("No hay una letra guardada para esta canción.")
+            else -> Column(Modifier.fillMaxSize()) {
+                if (current.synced) {
+                    fun save(offset: Long) {
+                        if (saving) return
+                        saving = true
+                        scope.launch {
+                            try { doc = assets.adjust(track, offset.coerceIn(-30_000, 30_000)); error = null }
+                            catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { error = "No pudimos guardar el ajuste en el dispositivo." }
+                            finally { saving = false }
+                        }
+                    }
+                    val shift = current.adjustmentMs
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(enabled = !saving && shift > -30_000, onClick = { save(shift - 100) }) { Text("− 0,1 s") }
+                        TextButton(enabled = !saving && shift != 0L, onClick = { save(0) }) {
+                            Text(String.format(java.util.Locale.forLanguageTag("es"), "%+.1f s", shift / 1000.0))
+                        }
+                        TextButton(enabled = !saving && shift < 30_000, onClick = { save(shift + 100) }) { Text("+ 0,1 s") }
+                    }
+                    Text("Ajuste local · Toca el valor para restablecerlo", color = Muted, fontSize = 12.sp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally))
+                }
+                if (error != null) Text(error.orEmpty(), color = Amber)
+                Box(Modifier.weight(1f)) { LyricLines(current, positionMs, seek) }
+            }
+        }
+    }
 }
 
 @UnstableApi
@@ -261,14 +333,14 @@ private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: Play
                         }
                     }
                 }
-                ListeningPanel.LYRICS -> PanelNotice("No hay una letra guardada para esta canción.")
+                ListeningPanel.LYRICS -> SavedLyricsPanel(track, player.positionMs, model::seek)
                 ListeningPanel.PLAYER -> {
                     val side = minOf(328.dp, maxWidth * .8f,
                         (maxHeight * if (largeType) .25f else .43f).coerceAtLeast(112.dp))
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                         horizontalAlignment = Alignment.CenterHorizontally) {
-                        OfflineCover(track, Modifier.size(side))
+                        OfflineCover(track, Modifier.size(side), 640)
                         Column(Modifier.fillMaxWidth()) {
                             Text("Sin conexión · " + player.status, color = Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             Text(track.title, fontSize = 23.sp, lineHeight = 27.sp, fontWeight = FontWeight.Bold,

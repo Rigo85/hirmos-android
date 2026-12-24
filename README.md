@@ -173,7 +173,30 @@ Android 14 y posteriores usan un trabajo de transferencia iniciado por el
 usuario. Android 10 a 13 usan un servicio de primer plano de tipo
 `dataSync`. Una descarga nunca toma el control de la reproducción.
 Cerrar el acceso pausa las transferencias y conserva los archivos.
-La reproducción sin conexión y el envío de sus escuchas siguen en desarrollo.
+
+Al terminar el lote, Hirmos intenta guardar las portadas y letras disponibles.
+Para completar descargas anteriores, abre **Descargas → Transferencias →
+Preparar portadas y letras**. No se vuelven a descargar las canciones.
+Puedes detener esta tarea y seguir escuchando la música guardada.
+
+### Escuchar sin conexión
+
+1. Entra en **Descargas → Sin conexión** y elige una canción. El teléfono
+   usa una cola local. Si estaba sonando el escritorio, seguirá sonando allí.
+2. Puedes cambiar de canción, repetir, consultar la cola y ajustar las
+   letras sincronizadas guardadas. El ajuste se conserva en el teléfono.
+   Si cierras la aplicación, al abrirla de nuevo podrás reanudar desde
+   el último punto guardado, en pausa.
+3. Pulsa **Volver a online** para comprobar el acceso y enviar los tramos
+   escuchados a tu cuenta. Si falta conexión, puedes seguir en modo local.
+   Recuperar la red por sí solo mantiene la cola local y deja pendientes
+   las escuchas. Para tomar el control de otro equipo usa la acción de
+   traspaso del reproductor online.
+
+Las escuchas pendientes y las descargas pertenecen a la cuenta y al
+servidor donde las guardaste. El envío a ListenBrainz depende de tu
+configuración en Hirmos. Borrar los datos de la aplicación o desinstalarla
+elimina las copias locales y las escuchas que aún no se hayan enviado.
 
 ## Compilar
 
@@ -223,6 +246,12 @@ cancelación, propiedad y recuperación. `OriginalDownloadIntegrationTest`
 requiere los mismos argumentos de laboratorio que `OnlineApiIntegrationTest`.
 Compara la reanudación por rangos de Media3 con la descarga de originales
 completos mediante la API de prueba.
+
+`OfflinePlaybackTest` comprueba la reproducción local con Media3, la
+restauración en pausa, los archivos ausentes y la portada de la sesión.
+`OfflineDeliveryTest` cubre la entrega de escuchas y su aislamiento entre
+cuentas. Las pruebas de integración comprueban la respuesta de la API
+al repetir un envío y el control remoto durante los cambios de modo.
 
 `OnlineAccessTest` comprueba el contrato HTTP, reintentos, cancelación,
 redirecciones, renovación, caché de imágenes, navegación y cierre frente

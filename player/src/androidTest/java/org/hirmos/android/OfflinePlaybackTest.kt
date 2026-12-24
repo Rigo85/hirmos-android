@@ -65,7 +65,7 @@ class OfflinePlaybackTest {
         try {
             shelf.keep(owner, SavePlan.track(rows.last()))
             shelf.keep(owner, SavePlan.album(album))
-            while (shelf.next(expired, { true }) { _,_,_ -> }) Unit
+            while (shelf.next(expired, { true }) { _,_,_ -> }) { /* drain the isolated fixture */ }
             withContext(Dispatchers.Main) { local.open() }
             assertEquals(rows.map { it.id }, view.state.value.inventory!!.rows(DownloadView.ALBUMS, "")
                 .single().tracks.map { it.ref })
@@ -93,6 +93,30 @@ class OfflinePlaybackTest {
         assertFalse(shelf.inventory(owner).songs.getValue(row.ref).ready)
         resolver.activate(owner,shelf)
         assertTrue(runCatching { resolver.resolveDataSpec(input) }.exceptionOrNull() is OriginalResolver.Unavailable)
+    }
+
+    @Test fun onlyCurrentItemCarriesAnImageAndTimeDoesNotRestartWhileItArrives() = lab {
+        val image = context.resources.openRawResource(R.raw.hirmos_cover).use { it.readBytes() }
+        val first = snapshot.songs.getValue(rows.first().id)
+        assertTrue(shelf.saveAsset(first, DownloadAsset.COVER, image) { true })
+        play()
+        await { isPlaying && currentPosition > 300 && mediaMetadata.artworkData != null }
+        val id = ledger.restore(owner).current!!.executionId
+        main {
+            assertNull(mediaMetadata.artworkUri)
+            assertEquals(rows.first().id, currentMediaItem?.mediaId)
+            assertTrue(mediaMetadata.artworkData!!.size in 1..131072)
+            seekToNextMediaItem()
+        }
+        await { isPlaying && currentMediaItemIndex == 1 && currentPosition > 300 }
+        main {
+            assertNull(getMediaItemAt(0).mediaMetadata.artworkData)
+            assertNull(mediaMetadata.artworkData)
+            pause()
+        }
+        val saved = ledger.restore(owner)
+        assertNotEquals(id, saved.current!!.executionId)
+        assertEquals(2, ledger.db.rows().batch(owner, Long.MAX_VALUE).map { it.executionId }.toSet().size)
     }
 
     @Test fun realSeekPauseAndRepeatCreateOnlyActualTimeAndDistinctExecutions() = lab {

@@ -416,7 +416,9 @@ class PlaybackService : MediaSessionService() {
         app.onlinePlayback.mutable.value = OnlinePlaybackState()
         check(app.online.park()?.ownerKey() == owner)
         app.downloads.quiesce()
-        val offline = OfflinePlayer(owner, player, mediaSource.originals, app.downloads.shelf, app.ledger, app.offline)
+        val offline = OfflinePlayer(owner, player, mediaSource.originals, app.downloads.shelf, app.ledger, app.offline) {
+            resources.openRawResource(R.raw.hirmos_cover).use { it.readBytes() }
+        }
         local = offline
         offline.open()
     }

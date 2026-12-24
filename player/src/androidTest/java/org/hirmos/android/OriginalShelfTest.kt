@@ -47,6 +47,116 @@ class OriginalShelfTest {
         } finally { db.close(); dir.deleteRecursively() }
     }
 
+    private fun lines(level: Int, offset: Long = 0): ByteArray {
+        val word = if (level < 3) "" else ""","words":[{"text":"OK","startMs":1200,"endMs":1400}]"""
+        val time = if (level < 2) "null" else "1200"
+        return """{"availability":"available","adjustmentMs":$offset,"lyrics":[
+            {"synced":${level > 1},"lines":[{"text":"OK","startMs":$time$word}]}]}""".toByteArray()
+    }
+    private val illustrated = track.copy(cover = ArtworkRef.parse("/api/music/covers/sample"))
+    private fun art() = context.resources.openRawResource(R.raw.hirmos_cover).use { it.readBytes() }
+    private suspend fun Lab.keepIllustrated(): Original {
+        shelf.keep(owner, SavePlan.track(illustrated))
+        server.enqueue(response)
+        assertTrue(next())
+        return snapshot.songs.getValue(track.id)
+    }
+
+    @Test fun coverAndLyricsNeedSameAccountAndValidBodiesAndNeverAffectTheAudio() = test {
+        val file = keepIllustrated()
+        val http = HirmosHttp(true)
+        fun reply(mime: String, payload: ByteArray, asId: String = account.id) = MockResponse.Builder()
+            .addHeader("x-hirmos-account-id", asId).addHeader("Content-Type", mime)
+            .body(okio.Buffer().write(payload)).build()
+        val reader = AssetReader(http::downloadAsset)
+        val assets = shelf.assets
+        for (bad in listOf(reply("image/jpeg", art(), "other"), reply("image/svg+xml", "<svg/>".toByteArray()),
+            reply("image/jpeg", "<html>".toByteArray()), reply("image/jpeg", ByteArray(2_097_153)),
+            MockResponse.Builder().code(302).addHeader("Location", server.url("/redirect").toString()).build())) {
+            server.enqueue(bad)
+            assertTrue(runCatching { assets.prepare(access, file, reader) { true } }.isFailure)
+            assertNull(assets.cover(file, 128))
+        }
+        server.enqueue(reply("image/png", art()))
+        server.enqueue(reply("application/json", lines(1), "other"))
+        assertTrue(runCatching { assets.prepare(access, file, reader) { true } }.isFailure)
+        assertNotNull(assets.cover(file, 128))
+        assertNull(assets.lyrics(file))
+        server.enqueue(reply("application/json", ByteArray(1_048_577)))
+        assertTrue(runCatching { assets.prepare(access, file, reader) { true } }.isFailure)
+        server.enqueue(reply("application/json", lines(3)))
+        assets.prepare(access, file, reader) { true }
+        assertEquals("OK", assets.lyrics(file)!!.lines.single().words.single().text)
+        assertEquals(10, server.requestCount)
+        assertEquals(payload, shelf.localFile(owner, track.id)!!.readText())
+        assertEquals(1, snapshot.ready)
+        assertNull(assets.cover(file.copy(owner = "e".repeat(64)), 320))
+        assertNull(assets.lyrics(file.copy(fileId = UUID.randomUUID().toString())))
+    }
+
+    @Test fun lyricPromotionPreservesLatestLocalOffsetAndNeverDowngradesOrRetriesTopQuality() = test {
+        val file = keepIllustrated()
+        val assets = shelf.assets
+        var hits = 0
+        suspend fun offer(level: Int, onReading: suspend () -> Unit = {}) {
+            assets.prepare(access, file, AssetReader { _, _, part ->
+                hits++
+                if (part == DownloadAsset.COVER) art() else { onReading(); lines(level, 200) }
+            }) { true }
+        }
+        offer(1)
+        assertFalse(assets.lyrics(file)!!.synced)
+        offer(2)
+        assertEquals(1000, assets.lyrics(file)!!.seekPosition(0)!!)
+        offer(1)
+        assertTrue(assets.lyrics(file)!!.synced)
+        offer(3) { assets.adjust(file, -500) }
+        offer(1) { fail("Word-timed document must not be replaced") }
+        assertEquals(5, hits)
+        assertEquals(1700, assets.lyrics(file)!!.seekPosition(0)!!)
+        assertEquals("OK", assets.lyrics(file)!!.lines.first().words.single().text)
+        assertTrue(runCatching { assets.adjust(file, 30_001) }.isFailure)
+    }
+
+    @Test fun lateOrCancelledAttachmentsCannotRecreateOrReplaceAnOriginal() = test {
+        val first = keepIllustrated()
+        var valid = true
+        val assets = shelf.assets
+        assets.prepare(access, first, AssetReader { _, _, _ -> valid = false; art() }) { valid }
+        assertEquals(1, root.walk().count { it.isFile })
+        assets.prepare(access, first, AssetReader { _, _, part ->
+            if (part == DownloadAsset.COVER) art() else {
+                shelf.remove(snapshot.selections.single().info)
+                assertEquals(0, root.walk().count { it.isFile })
+                val second = keepIllustrated()
+                assertNotEquals(first.fileId, second.fileId)
+                lines(2)
+            }
+        }) { true }
+        assertEquals(1, root.walk().count { it.isFile })
+        assertNull(assets.lyrics(snapshot.songs.getValue(first.ref)))
+    }
+
+    @Test fun sharedSelectionsRetainBothDetailsAndAReadFailureCannotLoseTheSong() = test {
+        val row = keepIllustrated()
+        shelf.keep(owner, SavePlan.album(album.copy(tracks = listOf(illustrated, second))))
+        val assets = shelf.assets
+        assets.prepare(access, row, AssetReader { _, _, part ->
+            if (part == DownloadAsset.COVER) art() else lines(2)
+        }) { true }
+        shelf.remove(snapshot.byKey.getValue("album:album").info)
+        assertEquals(3, root.walk().count { it.isFile })
+        assertNotNull(assets.cover(row, 640))
+        assertTrue(assets.lyrics(row)!!.synced)
+        root.walk().single { it.name.endsWith(".lyrics.json") }.writeText("bad")
+        assertTrue(runCatching { assets.lyrics(row) }.isFailure)
+        shelf.recover(owner, verify = true)
+        assertEquals(1, snapshot.ready)
+        assertEquals(row.digest, snapshot.songs.getValue(row.ref).digest)
+        shelf.remove(snapshot.selections.single().info)
+        assertEquals(0, root.walk().count { it.isFile })
+    }
+
     @Test fun sharedSongSurvivesRemovingItsAlbumAndHasExactlyTheOriginalBytes() = test {
         shelf.keep(owner, SavePlan.album(album))
         shelf.keep(owner, SavePlan.track(track))

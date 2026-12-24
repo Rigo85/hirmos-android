@@ -9,6 +9,8 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
 
+internal class MalformedAsset : IOException("Invalid saved attachment")
+
 /** All calls run on IO. Short journal operations serialize with publication, not with the network. */
 internal class OriginalShelf(
     private val db: OriginalIndex,
@@ -18,6 +20,38 @@ internal class OriginalShelf(
 ) {
     private val rows get() = db.rows()
     private val writer = Mutex()
+    internal val assets = SavedAssets(this)
+
+    /** Read and publish only for the same surviving original. No network or decoding under the shelf lock. */
+    private fun owns(row: Original) = row.ready && rows.get(row.owner, row.ref)?.let {
+        it.ready && row.fileId == it.fileId && it.digest == row.digest && matches(it)
+    } == true
+
+    @Synchronized internal fun asset(row: Original, part: DownloadAsset): ByteArray? {
+        if (!owns(row)) return null
+        val source = file(row, part.suffix)
+        if (!source.exists()) return null
+        val size = source.length()
+        if (size !in 1L..part.limit) throw MalformedAsset()
+        return ByteArray(size.toInt()).also { bytes ->
+            source.inputStream().use { java.io.DataInputStream(it).readFully(bytes) }
+        }
+    }
+
+    @Synchronized internal fun saveAsset(row: Original, part: DownloadAsset, bytes: ByteArray, valid: () -> Boolean): Boolean {
+        require(bytes.size.toLong() in 1L..part.limit)
+        if (!valid() || !owns(row)) return false
+        val partFile = file(row, part.suffix + ".part")
+        try {
+            partFile.outputStream().use { stream -> stream.write(bytes); stream.fd.sync() }
+            if (!valid()) return false
+            if (!partFile.renameTo(file(row, part.suffix))) throw IOException("Cannot publish attachment")
+            return true
+        } finally {
+            if (partFile.exists()) partFile.delete()
+        }
+    }
+
     private val ownerPattern = Regex("[a-f0-9]{64}")
     private fun file(row: Original, suffix: String = ".audio"): File {
         require(ownerPattern.matches(row.owner) && UUID.fromString(row.fileId).toString() == row.fileId)
@@ -76,6 +110,7 @@ internal class OriginalShelf(
                 else -> Unit
             }
             file(row, ".part").discard()
+            for (part in DownloadAsset.entries) file(row, part.suffix + ".part").delete()
         }
     }
 
@@ -143,6 +178,10 @@ internal class OriginalShelf(
     }
 
     private fun finishRemoval(row: Original) {
+        for (part in DownloadAsset.entries) {
+            file(row, part.suffix + ".part").discard()
+            file(row, part.suffix).discard()
+        }
         file(row, ".part").discard()
         file(row).discard()
         rows.forget(row.owner, row.ref)

@@ -4,13 +4,14 @@ import android.os.Handler
 import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
+import org.hirmos.android.online.SessionArtwork
 import org.hirmos.android.downloads.Original
 import org.hirmos.android.downloads.OriginalShelf
 
@@ -23,6 +24,7 @@ internal class OfflinePlayer(
     private val shelf: OriginalShelf,
     private val ledger: ListeningStore,
     private val view: OfflineSession,
+    private val fallback: (() -> ByteArray)? = null,
 ) : Player.Listener {
     private val clock = ListenClock()
     private val handler = Handler(engine.applicationLooper)
@@ -32,6 +34,39 @@ internal class OfflinePlayer(
     private var queue = emptyList<Original>()
     private var items = emptyList<MediaItem>()
     private val failed = mutableSetOf<String>()
+    private val artworkScope = MainScope()
+    private var art: Job? = null
+    private var selected = -1
+
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        if (!closed && !replacing && mediaItem != null) selectArtwork()
+    }
+
+    /** Only the playing item carries a compact image through MediaSession, even for very long queues. */
+    private fun selectArtwork() {
+        val index = engine.currentMediaItemIndex
+        val row = queue.getOrNull(index) ?: return
+        if (selected == index || engine.currentMediaItem?.mediaId != row.ref) return
+        val previous = selected
+        selected = index
+        art?.cancel()
+        if (previous in items.indices) engine.replaceMediaItem(previous, items[previous])
+        art = artworkScope.launch {
+            val data = withContext(Dispatchers.Default) {
+                val bytes = try {
+                    shelf.assets.cover(row, 320)?.let { SessionArtwork.encode(it) }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { null }
+                bytes ?: runCatching { fallback?.invoke() }.getOrNull()
+            } ?: return@launch
+            if (closed || selected != index || engine.currentMediaItemIndex != index ||
+                engine.currentMediaItem?.mediaId != row.ref || queue.getOrNull(index) !== row) return@launch
+            val base = items[index]
+            val meta = base.mediaMetadata.buildUpon()
+                .setArtworkData(data, MediaMetadata.PICTURE_TYPE_FRONT_COVER).build()
+            engine.replaceMediaItem(index, base.buildUpon().setMediaMetadata(meta).build())
+        }
+    }
 
     suspend fun open() {
         shelf.recover(owner)
@@ -67,6 +102,8 @@ internal class OfflinePlayer(
         engine.pause()
         checkpoint()
         replacing = true
+        art?.cancel()
+        selected = -1
         try {
             val keepRepeat = queue.isNotEmpty()
             queue = rows
@@ -81,6 +118,7 @@ internal class OfflinePlayer(
             engine.prepare()
         } finally { replacing = false }
         checkpoint(newOrder = rows.map { it.ref })
+        selectArtwork()
     }
 
     private fun record(position: Long, playing: Boolean, order: List<String>? = null) {
@@ -148,6 +186,7 @@ internal class OfflinePlayer(
         if (closed) return
         checkpoint()
         closed = true
+        artworkScope.cancel()
         engine.removeListener(this)
         handler.removeCallbacksAndMessages(null)
         engine.pause()
