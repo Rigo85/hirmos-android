@@ -2,12 +2,15 @@
 import {readFile} from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import {artistDetailSchema,artistListResponseSchema,libraryStatsResponseSchema,libraryHomeResponseSchema,habitsResponseSchema,
+  offlineListenBatchSchema,offlineListenAckSchema,
   trackListResponseSchema,genreDetailResponseSchema,lyricsResponseSchema,resolveTracksResponseSchema,
   resolveTracksRequestSchema} from '../../packages/contracts/dist/index.js';
 import {queueEditSchema} from '../../packages/contracts/dist/queue.js';
 import {sessionResponseSchema,albumDetailSchema,albumListResponseSchema,playbackSnapshotSchema,playbackControlSchema,searchResponseSchema} from '../../packages/contracts/dist/index.js';
 const fixture=JSON.parse(await readFile(new URL('../player/src/androidTest/assets/online-contract.json',import.meta.url),'utf8'));
 sessionResponseSchema.parse(fixture.session);
+const batch=offlineListenBatchSchema.parse(fixture.offline);
+assert.deepEqual(offlineListenAckSchema.parse(fixture.ack).accepted,batch.reports.map(r=>r.id));
 albumDetailSchema.parse(fixture.album);
 albumListResponseSchema.parse({albums:[fixture.album],nextCursor:null});
 const {sessionId,queueRevision}=playbackSnapshotSchema.parse(fixture.playback);
@@ -32,4 +35,4 @@ resolveTracksResponseSchema.parse({tracks,failures:[{reference:'another',code:'t
 assert.deepEqual(queueEditSchema.parse(fixture.selectItem),fixture.selectItem);
 assert.equal(fixture.selectItem.expectedQueueRevision,queueRevision);
 assert.equal(fixture.selectItem.currentQueueItemId,fixture.playback.currentQueueItemId);
-console.log('Android online fixture: session, album, album-page, search, playback v6 natural end, library, lyrics and queue selection match Hirmos schemas');
+console.log('Android fixtures for sessions, catalog, playback v6, queue, lyrics and offline listening match Hirmos schemas');

@@ -6,6 +6,9 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import org.hirmos.android.offline.BatchAck
+import org.hirmos.android.offline.Heard
+import org.hirmos.android.offline.encodeReports
 import java.io.IOException
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -41,6 +44,13 @@ interface OnlineGateway {
 /** Credentials are immutable request inputs, not a process-wide cookie jar. */
 class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            // Let the caller budget a retry. OkHttp would immediately replay a 503 with a zero wait.
+            if (response.code == 503 && response.header("Retry-After")?.toLongOrNull() == 0L)
+                response.newBuilder().removeHeader("Retry-After").build()
+            else response
+        }
         .retryOnConnectionFailure(false).connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS).callTimeout(7, TimeUnit.SECONDS).build()
 
@@ -65,6 +75,12 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
     }
     override suspend fun session(access: AccessRecord): SessionInfo = parse {
         OnlineJson.session(JSONObject(request(address(access), "session", "GET", listOf("api", "auth", "session"), access).text))
+    }
+    internal suspend fun offline(access: AccessRecord, batch: List<Heard>): BatchAck = parse {
+        val body = encodeReports(batch)
+        require(body.toString().toByteArray().size <= 128 * 1024)
+        BatchAck.parse(JSONObject(request(address(access), "offline", "POST",
+            listOf("api", "activity", "offline"), access, body).text), batch)
     }
     override suspend fun logout(access: AccessRecord) {
         request(address(access), "logout", "POST", listOf("api", "auth", "logout"), access,
@@ -165,6 +181,7 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
         val url = server.path(*path.toTypedArray()).newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         val accept = if (imageSize != null) "image/webp,image/jpeg,image/png,image/avif,image/gif" else "application/json"
         val builder = Request.Builder().url(url).header("Accept", accept).header("User-Agent", "Hirmos-Android-Lab")
+        if (operation == "offline") builder.header("x-hirmos-account-id", requireNotNull(access).session.account.id)
         if (tag != null) builder.header("If-None-Match", tag)
         if (access != null) {
             require(access.server == server.origin)
@@ -178,6 +195,7 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
         try {
             return withContext(Dispatchers.IO) { withTimeout(15_000) {
                 for (attempt in 1..2) {
+                    currentCoroutineContext().ensureActive()
                     val started = System.nanoTime()
                     var outcome = "cancelled"
                     try {

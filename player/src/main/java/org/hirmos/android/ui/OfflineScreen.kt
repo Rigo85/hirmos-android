@@ -1,0 +1,303 @@
+package org.hirmos.android.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import kotlinx.coroutines.delay
+import org.hirmos.android.HirmosApplication
+import org.hirmos.android.downloads.Original
+import org.hirmos.android.offline.LocalPhase
+import org.hirmos.android.offline.LocalView
+
+@UnstableApi
+@Composable
+internal fun LocalLoading(view: LocalView, model: PlaybackViewModel) {
+    val player by model.state.collectAsStateWithLifecycle()
+    HirmosTheme {
+        Surface(Modifier.fillMaxSize(), color = Background) {
+            Column(Modifier.safeDrawingPadding().padding(28.dp), verticalArrangement = Arrangement.Center) {
+                Eyebrow("HIRMOS")
+                Spacer(Modifier.height(12.dp))
+                when {
+                    !player.connected && !player.binding -> TextButton(onClick = model::connect) { Text("Recuperar reproductor") }
+                    view.phase == LocalPhase.UNAVAILABLE -> {
+                        Text(view.message.orEmpty())
+                        TextButton(onClick = model::resetMode) { Text("Volver al acceso online") }
+                    }
+                    else -> {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if (view.phase == LocalPhase.ENTERING)
+                            Text("Abriendo descargas…", modifier = Modifier.padding(top = 14.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ReportNote(owner: String, offline: Boolean = false) {
+    val app = LocalContext.current.applicationContext as HirmosApplication
+    val report by app.ledger.status.collectAsStateWithLifecycle()
+    val info = report?.takeIf { it.owner == owner } ?: return
+    val description = when {
+        info.warning != null -> info.warning
+        info.held > 0 -> "Hay registros de escucha que el servidor no confirmó. Pendientes ${info.pending} · En revisión ${info.held}"
+        info.pending > 0 && offline -> "Las escuchas se enviarán al volver a online."
+        info.pending > 0 -> "Tramos de escucha pendientes de confirmación · ${info.pending}"
+        else -> return
+    }
+    Text(description, color = if (info.warning != null || info.held > 0) Amber else Muted,
+        fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(vertical = 6.dp))
+}
+
+@UnstableApi
+@Composable
+internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: PlaybackViewModel) {
+    val inventory = view.inventory ?: return
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val player by model.state.collectAsStateWithLifecycle()
+    val rejected by model.commandMessage.collectAsStateWithLifecycle()
+    val current = if (player.loaded) view.queue.getOrNull(player.index) else null
+    var panel by rememberSaveable { mutableStateOf<ListeningPanel?>(null) }
+    var tab by rememberSaveable(inventory.owner) { mutableStateOf(DownloadView.ALBUMS) }
+    var query by rememberSaveable(inventory.owner) { mutableStateOf("") }
+    var group by rememberSaveable(inventory.owner) { mutableStateOf<String?>(null) }
+    val list = rememberLazyListState()
+    val entries = remember(inventory, tab, query) { inventory.rows(tab, query.trim()) }
+    val detail = entries.firstOrNull { it.id == group }
+    val tracks = remember(detail, entries) { detail?.tracks ?: entries.flatMap { it.tracks } }
+    LaunchedEffect(tab, query, group) { list.scrollToItem(0) }
+    LaunchedEffect(lifecycle, model) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            model.connect()
+            while (true) {
+                model.refresh()
+                delay(if (model.state.value.playing) 450 else 1300)
+            }
+        }
+    }
+    BackHandler(enabled = group != null && panel == null) { group = null }
+    HirmosTheme {
+        Scaffold(containerColor = Background, topBar = {
+            Column(Modifier.statusBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (detail != null) TextButton(onClick = { group = null }) { Text("Volver") }
+                    else Column(Modifier.weight(1f)) {
+                        Eyebrow("SIN CONEXIÓN")
+                        Text("Descargas", fontWeight = FontWeight.Bold, fontSize = 21.sp)
+                    }
+                    if (detail != null) Spacer(Modifier.weight(1f))
+                    if (!player.connected) TextButton(onClick = model::connect) { Text("Recuperar reproductor") }
+                    else TextButton(onClick = model::requestOnline) { Text("Volver a online") }
+                }
+                HorizontalDivider(color = Line)
+            }
+        }, bottomBar = {
+            if (current != null) LocalPlayerBar(current, player, model, view.queue, panel) { panel = it }
+        }) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
+                contentAlignment = Alignment.TopCenter) {
+                LazyColumn(Modifier.widthIn(max = 760.dp).fillMaxSize(), state = list,
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 30.dp)) {
+                    val warning = view.message ?: rejected
+                    if (warning != null) item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(warning, color = Amber, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                            IconButton(onClick = { app.offline.message(null); model.dismissError() }) {
+                                Icon(CloseIcon, "Cerrar aviso", Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                    if (detail == null) item {
+                        Text(songCount(inventory.ready) + " · " + shortSize(inventory.bytes), color = Muted, fontSize = 14.sp)
+                        ReportNote(inventory.owner, offline = true)
+                        DownloadTabs(tab, offline = true) { tab = it }
+                        OutlinedTextField(query, onValueChange = { query = it.take(180) }, singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 8.dp), shape = MaterialTheme.shapes.medium,
+                            colors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = SurfaceColor,
+                                focusedContainerColor = SurfaceColor, unfocusedBorderColor = Line),
+                            leadingIcon = { Icon(Search, null, Modifier.size(18.dp), tint = Muted) },
+                            placeholder = { Text("Buscar en descargas", fontSize = 14.sp, color = Muted) },
+                            trailingIcon = if (query.isEmpty()) null else ({
+                                IconButton(onClick = { query = "" }) { Icon(CloseIcon, "Borrar filtro") }
+                            }))
+                    } else item {
+                        Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OfflineCover(tracks.first(), Modifier.size(84.dp))
+                            Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                                Text(detail.title, fontWeight = FontWeight.Bold, fontSize = 23.sp, lineHeight = 28.sp)
+                                Text(detail.subtitle, color = Muted)
+                            }
+                        }
+                    }
+                    when {
+                        inventory.ready == 0 -> item {
+                            SectionTitle("Sin canciones guardadas")
+                            Text("Vuelve a online para descargar música. Aquí aparecerán las pistas completas.", color = Muted)
+                        }
+                        entries.isEmpty() -> item { Text("Sin resultados.", color = Muted) }
+                        detail == null && tab != DownloadView.SONGS -> items(entries, key = { it.id }) { row ->
+                            Row(Modifier.fillMaxWidth().clickable { group = row.id }.padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                OfflineCover(row.tracks.first(), Modifier.size(54.dp))
+                                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                                    Text(row.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(row.subtitle, color = Muted, fontSize = 13.sp)
+                                }
+                                IconButton(onClick = { model.playLocal(row.tracks) }, enabled = player.connected) {
+                                    Icon(PlayIcon, "Reproducir " + row.title, tint = Amber)
+                                }
+                            }
+                            HorizontalDivider(color = Line)
+                        }
+                        else -> {
+                            item {
+                                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Button(onClick = { model.playLocal(tracks) }, enabled = player.connected) { Text("Reproducir") }
+                                    OutlinedButton(onClick = { model.playLocal(tracks.shuffled()) },
+                                        enabled = player.connected && tracks.size > 1) { Text("Aleatorio") }
+                                }
+                            }
+                            itemsIndexed(tracks, key = { _, track -> track.ref }) { index, track ->
+                                LocalSong(track, current?.ref == track.ref, player.playing) {
+                                    if (view.queue == tracks) model.select(index) else model.playLocal(tracks, index)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalSong(track: Original, selected: Boolean, playing: Boolean, choose: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = choose).padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+        OfflineCover(track, Modifier.size(44.dp))
+        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            Text(track.title, fontWeight = FontWeight.SemiBold, color = if (selected) Amber else TextColor,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(track.artist, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text(time(track.durationMs), fontSize = 12.sp, color = Muted)
+        Icon(if (selected && playing) PauseIcon else PlayIcon, null,
+            Modifier.padding(start = 12.dp).size(18.dp), tint = if (selected) Amber else Muted)
+    }
+    HorizontalDivider(color = Line)
+}
+
+@Composable
+private fun OfflineCover(track: Original, modifier: Modifier) {
+    AlbumArtwork(modifier)
+}
+
+@UnstableApi
+@Composable
+private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: PlaybackViewModel,
+    queue: List<Original>, panel: ListeningPanel?, show: (ListeningPanel?) -> Unit) {
+    Surface(color = SurfaceColor) {
+        Column(Modifier.navigationBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+            HorizontalDivider(color = Line)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(onClickLabel = "Abrir reproductor") {
+                    show(ListeningPanel.PLAYER)
+                }, verticalAlignment = Alignment.CenterVertically) {
+                    OfflineCover(track, Modifier.size(48.dp))
+                    Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                        Text(track.title, maxLines = 1, fontWeight = FontWeight.SemiBold, overflow = TextOverflow.Ellipsis)
+                        Text(track.artist, maxLines = 1, color = Muted, fontSize = 12.sp, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                IconButton(onClick = { show(ListeningPanel.QUEUE) }) { Icon(QueueIcon, "Abrir cola local") }
+                IconButton(onClick = { show(ListeningPanel.PLAYER) }) { Icon(ExpandIcon, "Abrir reproducción local") }
+                PlayButton(player, model::toggle, Modifier.size(48.dp))
+            }
+        }
+    }
+    if (panel != null) ExpandedPlayer(panel, show) { largeType ->
+        if (panel != ListeningPanel.PLAYER) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OfflineCover(track, Modifier.size(40.dp))
+                Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                    Text(track.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(track.artist, fontSize = 13.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                PlayButton(player, model::toggle, Modifier.size(48.dp))
+            }
+            HorizontalDivider(color = Line)
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            when (panel) {
+                ListeningPanel.QUEUE -> {
+                    val list = rememberLazyListState(initialFirstVisibleItemIndex = player.index.coerceAtMost(queue.lastIndex))
+                    LazyColumn(Modifier.fillMaxSize(), state = list) {
+                        itemsIndexed(queue, key = { _, row -> row.ref }) { index, row ->
+                            LocalSong(row, index == player.index, player.playing) { model.select(index) }
+                        }
+                    }
+                }
+                ListeningPanel.LYRICS -> PanelNotice("No hay una letra guardada para esta canción.")
+                ListeningPanel.PLAYER -> {
+                    val side = minOf(328.dp, maxWidth * .8f,
+                        (maxHeight * if (largeType) .25f else .43f).coerceAtLeast(112.dp))
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        OfflineCover(track, Modifier.size(side))
+                        Column(Modifier.fillMaxWidth()) {
+                            Text("Sin conexión · " + player.status, color = Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text(track.title, fontSize = 23.sp, lineHeight = 27.sp, fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(vertical = 4.dp))
+                            Text(listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "),
+                                color = Muted, fontSize = 14.sp, lineHeight = 19.sp)
+                        }
+                        key(track.ref) { SeekControl(player, model::seek) }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = model::previous) { Icon(PreviousIcon, "Anterior", Modifier.size(30.dp)) }
+                            PlayButton(player, model::toggle, Modifier.size(64.dp))
+                            IconButton(onClick = model::next, enabled = player.canNext) {
+                                Icon(NextIcon, "Siguiente", Modifier.size(30.dp))
+                            }
+                        }
+                        TextButton(onClick = model::cycleRepeat) {
+                            Icon(RepeatIcon, null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(when (player.repeatMode) {
+                                Player.REPEAT_MODE_ONE -> "Repetir pista · 1"
+                                Player.REPEAT_MODE_ALL -> "Repetir cola"
+                                else -> "Repetición desactivada"
+                            })
+                        }
+                        Text("${player.index + 1} de ${queue.size} canciones", color = Muted, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}

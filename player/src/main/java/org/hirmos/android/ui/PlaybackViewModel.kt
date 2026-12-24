@@ -19,6 +19,7 @@ import org.hirmos.android.online.RemoteTarget
 import org.hirmos.android.network.SongChoice
 import org.hirmos.android.playback.PlaybackService
 import org.hirmos.android.playback.toBundle
+import org.hirmos.android.downloads.Original
 
 data class PlaybackUiState(
     val connected: Boolean = false, val loaded: Boolean = false, val index: Int = 0,
@@ -35,12 +36,14 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
     val state = mutableState.asStateFlow()
     val storageWarning = (application as HirmosApplication).checkpoints.warning
     val online = (application as HirmosApplication).onlinePlayback.state
+    internal val offline = (application as HirmosApplication).offline
     private var controller: MediaController? = null
     private var connection: ListenableFuture<MediaController>? = null
     private var cleared = false
     private var reconnectWhenBound = false
     private val commandFailure = MutableStateFlow<String?>(null)
     val commandMessage = commandFailure.asStateFlow()
+    internal fun dismissError() { commandFailure.value = null }
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) { refresh() }
     }
@@ -163,6 +166,20 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
             command(PlaybackService.CONNECT_ONLINE, Bundle().apply { putBoolean("restoreControl", true) })
     }
     fun localSamples() = command(PlaybackService.LOCAL_SAMPLES)
+    internal fun enterLocal(owner: String) = command(PlaybackService.OPEN_DOWNLOADS, Bundle().apply { putString("owner", owner) })
+    internal fun playLocal(tracks: List<Original>, index: Int = 0) {
+        val token = offline.offer(tracks, index)
+        if (token == null) {
+            offline.message(if (tracks.size > 5000) "Elige hasta 5000 canciones." else "Revisa las canciones guardadas.")
+            return
+        }
+        command(PlaybackService.PLAY_DOWNLOADS, Bundle().apply { putString("choice", token) })
+    }
+    internal fun requestOnline() = command(PlaybackService.REQUEST_ONLINE)
+    internal fun leaveLogin() = command(PlaybackService.CANCEL_RETURN)
+    internal fun finishReturn() = command(PlaybackService.FINISH_RETURN)
+    internal fun changeProfile() = command(PlaybackService.CHANGE_PROFILE)
+    internal fun resetMode() = command(PlaybackService.RESET_MODE)
     fun onlineSingle(id: String) = command(PlaybackService.SELECT_TRACK, Bundle().apply { putString("trackId", id) })
     fun onlineQueueItem(choice: QueueChoice) = command(PlaybackService.SELECT_QUEUE_ITEM, choice.toBundle())
     fun onlineSongList(choice: SongChoice) = command(PlaybackService.SELECT_LIST, choice.toBundle())

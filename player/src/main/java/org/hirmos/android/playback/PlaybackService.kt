@@ -28,6 +28,10 @@ import org.hirmos.android.data.PlaybackModeStore
 import org.hirmos.android.BuildConfig
 import org.hirmos.android.network.*
 import org.hirmos.android.online.*
+import org.hirmos.android.downloads.ownerKey
+import org.hirmos.android.offline.LocalPhase
+import org.hirmos.android.offline.LocalView
+import org.hirmos.android.offline.OfflinePlayer
 import kotlinx.coroutines.*
 import java.io.FileDescriptor
 import java.io.PrintWriter
@@ -41,6 +45,8 @@ class PlaybackService : MediaSessionService() {
     private lateinit var modeStore: PlaybackModeStore
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var onlineRequested = false
+    private var local: OfflinePlayer? = null
+    private var changingMode = false
     private var coordinator: OnlineCoordinator? = null
     private var metrics: PlaybackMetrics? = null
     private var connecting: Job? = null
@@ -64,6 +70,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        app.offline.show(LocalView())
         modeStore = PlaybackModeStore(this)
         mediaSource = AuthenticatedMediaSource(this, BuildConfig.ALLOW_LAB_HTTP)
         val builder = DefaultPreloadManager.Builder(this) {
@@ -130,18 +137,23 @@ class PlaybackService : MediaSessionService() {
                 val checkpoint = try { saved.get() } catch (_: Exception) { PlaybackCheckpoint() }
                 serviceScope.launch {
                     try {
-                        onlineRequested = modeStore.online()
-                        if (onlineRequested) {
-                            app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, connecting = true)
-                            app.online.initialize()
-                        } else restoreLocal(checkpoint)
+                        val mode = modeStore.read()
+                        onlineRequested = mode.online
+                        if (mode.owner != null) restoreDownloads(mode.owner)
+                        else {
+                            if (onlineRequested) {
+                                app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, connecting = true)
+                                app.online.initialize()
+                            } else restoreLocal(checkpoint)
+                            app.offline.show(LocalView(LocalPhase.STANDARD))
+                        }
                         ready = true; restored.set(checkpoint); facade.refresh()
                         if (onlineRequested) app.online.authenticatedAccess.value?.let(::connectOnline)
                     } catch (e: CancellationException) { throw e }
                     catch (_: Exception) {
-                        onlineRequested = true // Unknown persisted mode must never resume the sample queue.
+                        onlineRequested = false
                         ready = true; restored.set(checkpoint)
-                        app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, message = "No pudimos recuperar el modo de reproducción.")
+                        unavailable()
                     }
                 }
             }
@@ -149,6 +161,7 @@ class PlaybackService : MediaSessionService() {
         serviceScope.launch { app.online.authenticatedAccess.collect { access ->
             if (ready && onlineRequested) {
                 if (access == null) {
+                    app.stopReports()
                     connecting?.cancel(); selectionRequest?.cancel(); coordinator?.close(); coordinator = null
                     metrics = null; installedAccess = null; player.pause(); player.clearMediaItems()
                     app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, message = "Renueva el acceso online para continuar.")
@@ -191,7 +204,15 @@ class PlaybackService : MediaSessionService() {
             serviceScope.launch {
                 try {
                     withTimeout(15_000) { while (!ready) delay(20) }
+                    val action = customCommand.customAction
+                    if (changingMode || !allowed(action)) {
+                        future.set(SessionResult(SessionError.ERROR_INVALID_STATE))
+                        return@launch
+                    }
                     when (customCommand.customAction) {
+                        OPEN_DOWNLOADS, REQUEST_ONLINE, CANCEL_RETURN, FINISH_RETURN, CHANGE_PROFILE, RESET_MODE ->
+                            switch(action, args)
+                        PLAY_DOWNLOADS -> app.offline.take(args.getString("choice"))?.let { local?.play(it) }
                         CONNECT_ONLINE -> {
                             val automatic = args.getBoolean("restoreControl")
                             if (automatic && (!onlineRequested || !app.onlinePlayback.state.value.automaticReconnect ||
@@ -199,7 +220,12 @@ class PlaybackService : MediaSessionService() {
                                 future.set(SessionResult(SessionResult.RESULT_SUCCESS))
                                 return@launch
                             }
-                            if (!onlineRequested) { saveCheckpoint(); modeStore.save(true); onlineRequested = true }
+                            if (!onlineRequested) {
+                                if (app.online.authenticatedAccess.value == null) error("No authenticated access")
+                                changingMode = true
+                                try { saveCheckpoint(); modeStore.save(true); onlineRequested = true }
+                                finally { changingMode = false }
+                            }
                             app.onlinePlayback.mutable.value = app.onlinePlayback.state.value.copy(active = true)
                             app.online.authenticatedAccess.value?.let {
                                 // Never replace a healthy coordinator, its audio buffer, or a handshake in progress.
@@ -208,15 +234,19 @@ class PlaybackService : MediaSessionService() {
                             facade.refresh()
                         }
                         LOCAL_SAMPLES -> {
-                            connecting?.cancelAndJoin(); selectionRequest?.cancelAndJoin()
-                            val old = coordinator
-                            try { old?.detach() } finally {
-                                old?.close()
-                                if (coordinator === old) coordinator = null
-                            }
-                            modeStore.save(false); onlineRequested = false; installedAccess = null; metrics = null
-                            val checkpoint = withContext(Dispatchers.IO) { checkpoints.load().get() }
-                            restoreLocal(checkpoint); app.onlinePlayback.mutable.value = OnlinePlaybackState(); facade.refresh()
+                            changingMode = true
+                            try {
+                                app.stopReports()
+                                connecting?.cancelAndJoin(); selectionRequest?.cancelAndJoin()
+                                val old = coordinator
+                                try { old?.detach() } finally {
+                                    old?.close()
+                                    if (coordinator === old) coordinator = null
+                                }
+                                modeStore.save(false); onlineRequested = false; installedAccess = null; metrics = null
+                                val checkpoint = withContext(Dispatchers.IO) { checkpoints.load().get() }
+                                restoreLocal(checkpoint); app.onlinePlayback.mutable.value = OnlinePlaybackState(); facade.refresh()
+                            } finally { changingMode = false }
                         }
                         SELECT_TRACK, SELECT_QUEUE_ITEM, SELECT_LIST, SELECT_ALBUM -> prepareSelection(customCommand.customAction, args)
                         ONLINE_CONTROL -> coordinator?.control(requireNotNull(args.getString("action")),
@@ -246,6 +276,12 @@ class PlaybackService : MediaSessionService() {
                     val action = customCommand.customAction
                     val category = if (failure is android.os.NetworkOnMainThreadException) "thread" else "service"
                     Log.w(TAG, "command=${action.substringAfterLast('.')} outcome=$category")
+                    if (action in LOCAL_COMMANDS) {
+                        if (action == PLAY_DOWNLOADS) app.offline.message("No pudimos abrir la selección de este dispositivo.")
+                        else unavailable()
+                        future.set(SessionResult(SessionError.ERROR_UNKNOWN))
+                        return@launch
+                    }
                     if (action == ONLINE_CLAIM) metrics?.claim(PlaybackMetrics.Claim.FAILED)
                     if (coordinator?.connected != true) connectionUnavailable("Se perdió la conexión con el reproductor. Vuelve a conectar.")
                     else showOnlineMessage(if (action == ONLINE_CLAIM) "No pudimos tomar el control. Inténtalo de nuevo."
@@ -260,11 +296,141 @@ class PlaybackService : MediaSessionService() {
             isForPlayback: Boolean): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
             if (onlineRequested) Futures.immediateFailedFuture(IllegalStateException("Open Hirmos to explicitly resume online playback"))
             else Futures.transform(restored, { checkpoint ->
-                check(!onlineRequested) { "Open Hirmos to explicitly resume online playback" }
+                check(!onlineRequested && !changingMode) { "Open Hirmos to explicitly resume online playback" }
+                local?.let { return@transform it.resumable() }
+                check(app.offline.state.value.phase == LocalPhase.STANDARD)
                 checkNotNull(checkpoint)
                 MediaSession.MediaItemsWithStartPosition(LabCatalog.items(this@PlaybackService),
                     LabCatalog.ids.indexOf(checkpoint.mediaId), checkpoint.positionMs)
             }, mainExecutor)
+    }
+
+    private fun allowed(action: String) = when (app.offline.state.value.phase) {
+        LocalPhase.STANDARD -> action == OPEN_DOWNLOADS || action !in LOCAL_COMMANDS
+        LocalPhase.LOCAL -> action == PLAY_DOWNLOADS || action == REQUEST_ONLINE
+        LocalPhase.RETURNING -> action == CANCEL_RETURN || action == FINISH_RETURN || action == CHANGE_PROFILE
+        LocalPhase.UNAVAILABLE -> action == RESET_MODE
+        else -> false
+    }
+
+    private suspend fun switch(action: String, args: Bundle) {
+        changingMode = true
+        try {
+            when (action) {
+                OPEN_DOWNLOADS -> {
+                    val state = app.online.state.value
+                    val account = state.account ?: return
+                    val owner = ownerKey(state.server, account.id)
+                    // Reject taps from an earlier profile, even when credentials just changed.
+                    if (args.getString("owner") != owner || state.phase == AccessPhase.INITIAL ||
+                        state.phase != AccessPhase.READY && state.busy) return
+                    if (!onlineRequested) saveCheckpoint()
+                    app.offline.show(LocalView(LocalPhase.ENTERING))
+                    try { modeStore.offline(owner) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) {
+                        showOnlineMessage("No pudimos guardar el modo sin conexión. Revisa el almacenamiento.")
+                        app.offline.show(LocalView(LocalPhase.STANDARD))
+                        return
+                    }
+                    restoreDownloads(owner)
+                    facade.refresh()
+                }
+                REQUEST_ONLINE -> {
+                    app.offline.show(app.offline.state.value.copy(phase = LocalPhase.RETURNING, message = null))
+                    app.online.requestReturn()
+                }
+                CANCEL_RETURN -> {
+                    val view = app.offline.state.value
+                    app.offline.show(view.copy(phase = LocalPhase.COMMITTING))
+                    check(app.online.park()?.ownerKey() == local?.owner)
+                    app.offline.show(view.copy(phase = LocalPhase.LOCAL))
+                }
+                CHANGE_PROFILE, FINISH_RETURN -> {
+                    val current = local ?: return
+                    val access = app.online.authenticatedAccess.value
+                    val changingProfile = action == CHANGE_PROFILE
+                    if (changingProfile) {
+                        // Only the confirmation dialog after a failed/expired validation can leave this profile.
+                        val login = app.online.state.value
+                        val account = login.account ?: return
+                        if (login.busy || access != null || current.owner != ownerKey(login.server, account.id)) return
+                    } else if (access == null || access.ownerKey() != current.owner ||
+                        access.session.expiresAt <= System.currentTimeMillis()) {
+                        app.online.park()
+                        app.offline.show(app.offline.state.value.copy(phase = LocalPhase.LOCAL,
+                            message = "No pudimos validar la cuenta de estas descargas."))
+                        return
+                    }
+                    val view = app.offline.state.value
+                    app.offline.show(view.copy(phase = LocalPhase.COMMITTING))
+                    try { modeStore.save(true) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) {
+                        app.online.park()
+                        app.offline.show(view.copy(phase = LocalPhase.LOCAL, message = "No se pudo guardar el cambio de modo."))
+                        return
+                    }
+                    check(app.online.authenticatedAccess.value === access)
+                    current.close()
+                    local = null
+                    app.ledger.refresh(current.owner)
+                    onlineRequested = true
+                    if (changingProfile) {
+                        app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true)
+                        app.online.logout(forgetAccount = true)
+                    }
+                    app.offline.show(LocalView(LocalPhase.STANDARD))
+                    if (!changingProfile) connectOnline(checkNotNull(access))
+                    facade.refresh()
+                }
+                RESET_MODE -> {
+                    modeStore.save(true)
+                    app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, connecting = true)
+                    onlineRequested = true
+                    app.online.restartLogin()
+                    app.offline.show(LocalView(LocalPhase.STANDARD))
+                    facade.refresh()
+                }
+            }
+        } finally { changingMode = false }
+    }
+
+    private suspend fun restoreDownloads(owner: String) {
+        app.stopReports()
+        app.downloads.pause()
+        connecting?.cancelAndJoin()
+        selectionRequest?.cancelAndJoin()
+        val old = coordinator
+        coordinator = null
+        // detach() only releases a live lease held by this device. A lost ACK cannot stall local playback.
+        try { withTimeoutOrNull(1500) { old?.detach() } }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { Log.w(TAG, "detach_unconfirmed") }
+        finally { old?.close() }
+        metrics = null
+        installedAccess = null
+        player.pause()
+        player.clearMediaItems()
+        onlineRequested = false
+        app.onlinePlayback.mutable.value = OnlinePlaybackState()
+        check(app.online.park()?.ownerKey() == owner)
+        app.downloads.quiesce()
+        val offline = OfflinePlayer(owner, player, mediaSource.originals, app.downloads.shelf, app.ledger, app.offline)
+        local = offline
+        offline.open()
+    }
+
+    private fun unavailable() {
+        onlineRequested = false
+        app.stopReports()
+        local?.close()
+        local = null
+        player.pause()
+        player.clearMediaItems()
+        app.offline.show(LocalView(LocalPhase.UNAVAILABLE,
+            message = "No pudimos abrir los datos locales. Las descargas se conservan."))
+        facade.refresh()
     }
 
     /** The most recent tap supersedes pending metadata work. Progress reports must not eat a selection. */
@@ -320,7 +486,10 @@ class PlaybackService : MediaSessionService() {
 
     private fun saveCheckpoint() {
         if (!ready || destroyed || onlineRequested) return
+        local?.let { it.checkpoint(); return }
+        if (app.offline.state.value.phase != LocalPhase.STANDARD) return
         val id = player.currentMediaItem?.mediaId ?: return
+        if (id !in LabCatalog.ids) return
         checkpoints.save(PlaybackCheckpoint(mediaId = id, positionMs = player.currentPosition,
             repeatMode = player.repeatMode))
     }
@@ -351,6 +520,7 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         saveCheckpoint()
         destroyed = true
+        local?.close(); local = null
         coordinator?.close(); serviceScope.cancel(); mediaSource.close()
         handler.removeCallbacksAndMessages(null)
         restored.cancel(false)
@@ -371,6 +541,8 @@ class PlaybackService : MediaSessionService() {
         connecting?.cancel(); selectionRequest?.cancel(); coordinator?.close(); coordinator = null
         metrics = null; player.pause(); player.clearMediaItems(); installedAccess = access
         player.setWakeMode(C.WAKE_MODE_NETWORK)
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        app.reportOnline()
         app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, connecting = true)
         connecting = serviceScope.launch {
             try {
@@ -411,7 +583,16 @@ class PlaybackService : MediaSessionService() {
         const val ONLINE_CLAIM = "hirmos.online.claim"
         const val ONLINE_REPEAT = "hirmos.online.repeat"
         const val CONFIRM_REPLACE = "hirmos.online.replace"
+        internal const val OPEN_DOWNLOADS = "hirmos.local.enter"
+        internal const val PLAY_DOWNLOADS = "hirmos.local.play"
+        internal const val REQUEST_ONLINE = "hirmos.local.validate"
+        internal const val CANCEL_RETURN = "hirmos.local.cancel-return"
+        internal const val FINISH_RETURN = "hirmos.local.finish-return"
+        internal const val CHANGE_PROFILE = "hirmos.local.change-profile"
+        internal const val RESET_MODE = "hirmos.local.reset"
+        private val LOCAL_COMMANDS = listOf(OPEN_DOWNLOADS, PLAY_DOWNLOADS, REQUEST_ONLINE, CANCEL_RETURN, FINISH_RETURN,
+            CHANGE_PROFILE, RESET_MODE)
         val ONLINE_COMMANDS = listOf(CONNECT_ONLINE, LOCAL_SAMPLES, SELECT_ALBUM, SELECT_TRACK, SELECT_LIST,
-            SELECT_QUEUE_ITEM, ONLINE_CONTROL, ONLINE_CLAIM, ONLINE_REPEAT, CONFIRM_REPLACE, KEEP_QUEUE)
+            SELECT_QUEUE_ITEM, ONLINE_CONTROL, ONLINE_CLAIM, ONLINE_REPEAT, CONFIRM_REPLACE, KEEP_QUEUE) + LOCAL_COMMANDS
     }
 }

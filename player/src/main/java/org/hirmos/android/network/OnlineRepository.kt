@@ -67,6 +67,36 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     private var record: AccessRecord? = null
     private var work: Job? = null
     private var generation = 0L
+    private var parked = false
+
+    /** Preserve the credential envelope, including an expired profile, without starting session validation. */
+    internal suspend fun park(): AccessRecord? {
+        parked = true
+        generation++
+        val old = work
+        work = null
+        old?.cancel()
+        replaceAccess(null)
+        old?.join()
+        val profile = storage { store.read() }
+        record = profile
+        mutable.value = OnlineState(phase = AccessPhase.LOGIN, server = profile?.server.orEmpty(),
+            account = profile?.session?.account, retryAt = state.value.retryAt)
+        return profile
+    }
+
+    /** The explicit return may validate the stored account. It never takes playback ownership. */
+    internal fun requestReturn() {
+        parked = false
+        val profile = record ?: return
+        if (profile.cookie != null && profile.session.expiresAt > System.currentTimeMillis()) retrySession()
+    }
+
+    internal fun restartLogin() {
+        parked = false
+        mutable.value = OnlineState()
+        initialize()
+    }
 
     fun initialize() {
         if (state.value.phase != AccessPhase.INITIAL || state.value.busy) return
@@ -321,6 +351,7 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     }
 
     fun logout(forgetAccount: Boolean = false) {
+        if (parked) return
         replaceAccess(null)
         submit(replace = true) {
             // Join the cancelled writer first. A late login can never undo logout.
@@ -347,7 +378,7 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         storage { store.write(retained) }
     }
     private fun submit(replace: Boolean = false, action: suspend () -> Unit) {
-        if (!replace && state.value.busy) return
+        if (parked || !replace && state.value.busy) return
         val old = work
         if (replace) old?.cancel()
         val own = ++generation

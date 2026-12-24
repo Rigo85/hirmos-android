@@ -22,12 +22,14 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import org.hirmos.android.network.*
+import org.hirmos.android.downloads.ownerKey
 import androidx.media3.common.util.UnstableApi
 
 @OptIn(ExperimentalMaterial3Api::class)
 @UnstableApi
 @Composable
-fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: () -> Unit, samples: () -> Unit) {
+fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: () -> Unit, samples: () -> Unit,
+    returning: Boolean = false) {
     val state by repository.state.collectAsStateWithLifecycle()
     val session by model.online.collectAsStateWithLifecycle()
     val player by model.state.collectAsStateWithLifecycle()
@@ -37,7 +39,7 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
             connecting = player.binding, recoverable = false)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle, state.phase, state.account?.id, state.server, model) {
-        if (state.phase == AccessPhase.READY) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+        if (!returning && state.phase == AccessPhase.READY) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             // One fresh attempt per foreground visit after bounded transport recovery.
             // No queue operation, transfer of authority, play or retry of a previous command.
             model.connect()
@@ -46,15 +48,18 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
             model.recoverOnline()
         }
     }
-    LaunchedEffect(state.phase, player.connected) {
-        if (state.phase == AccessPhase.READY && player.connected && !playback.active) model.connectOnline()
+    LaunchedEffect(state.phase, player.connected, returning) {
+        if (state.phase == AccessPhase.READY && player.connected) {
+            if (returning) model.finishReturn()
+            else if (!playback.active) model.connectOnline()
+        }
     }
     var server by rememberSaveable { mutableStateOf("") }
     var email by rememberSaveable { mutableStateOf("") }
     // Never SavedState, disk, telemetry or a process-recreation bundle.
     val password = remember { TextFieldState() }
     var passwordVisible by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { repository.initialize() }
+    LaunchedEffect(Unit) { if (!returning) repository.initialize() }
     LaunchedEffect(state.server, state.account) { server = state.server; email = state.account?.email.orEmpty() }
     LaunchedEffect(state.phase) {
         if (state.phase == AccessPhase.READY) { password.edit { replace(0, length, "") }; passwordVisible = false }
@@ -68,17 +73,28 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
     }
     val available = !state.busy && remaining == 0L
     HirmosTheme {
-        if (state.phase == AccessPhase.READY) {
+        if (!returning && state.phase == AccessPhase.READY) {
             key(state.server, state.account?.id) {
                 CatalogScreen(state, remaining, repository, playback, model, back, samples)
             }
             return@HirmosTheme
         }
+        var changeProfile by remember(returning, state.server, state.account?.id) { mutableStateOf(false) }
         BackHandler(onBack = back)
+        if (returning && changeProfile && !state.busy && state.phase != AccessPhase.READY) {
+            AlertDialog(onDismissRequest = { changeProfile = false },
+                title = { Text("¿Usar otra cuenta?") },
+                text = { Text("Se pausará la música. Las descargas y escuchas pendientes quedarán guardadas para la cuenta actual.") },
+                confirmButton = {
+                    TextButton(onClick = { changeProfile = false; model.changeProfile() }) { Text("Cambiar de cuenta") }
+                },
+                dismissButton = { TextButton(onClick = { changeProfile = false }) { Text("Cancelar") } })
+        }
         Scaffold(containerColor = Background, topBar = {
-            TopAppBar(title = { Text("Conectar a Hirmos", fontSize = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            TopAppBar(title = { Text(if (returning) "Volver a online" else "Conectar a Hirmos",
+                fontSize = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = { TextButton(onClick = back) { Text("Volver") } },
-                actions = { TextButton(onClick = samples) { Text("Muestras") } },
+                actions = { if (!returning) TextButton(onClick = samples) { Text("Muestras") } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Background))
         }) { padding ->
             LazyColumn(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
@@ -95,11 +111,20 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
                         }
                     }
                 }
-                if (state.phase != AccessPhase.INITIAL) {
+                if (!returning && state.account != null && state.server.isNotBlank()) item {
+                    val owner = ownerKey(state.server, requireNotNull(state.account).id)
+                    OutlinedButton(onClick = { model.enterLocal(owner) }, enabled = player.connected && !state.busy,
+                        modifier = Modifier.fillMaxWidth()) { Text("Escuchar sin conexión") }
+                }
+                if (returning && (state.phase == AccessPhase.READY || state.busy)) item {
+                    Text("Comprobando el acceso. La música local seguirá sonando hasta validar tu cuenta.", color = Muted)
+                    if (!player.connected) TextButton(onClick = model::connect) { Text("Recuperar reproductor") }
+                } else if (state.phase != AccessPhase.INITIAL) {
                     item {
                         Text(if (state.account != null) "Renovar acceso" else "Tu música, en Hirmos", fontSize = 26.sp,
                             lineHeight = 32.sp, fontWeight = FontWeight.Bold)
-                        Text("Introduce el servidor y tu cuenta de Hirmos.", color = Muted, modifier = Modifier.padding(top = 8.dp))
+                        Text(if (returning) "Renueva tu cuenta para volver a online o pulsa Volver para seguir sin conexión."
+                            else "Introduce el servidor y tu cuenta de Hirmos.", color = Muted, modifier = Modifier.padding(top = 8.dp))
                     }
                     item { OutlinedTextField(value = server, onValueChange = { server = it }, enabled = !state.busy && state.account == null,
                         label = { Text("Servidor") }, placeholder = { Text("https://music.example.com") }, singleLine = true,
@@ -122,8 +147,10 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
                             OutlinedButton(onClick = repository::retrySession, enabled = available, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
                                 Text("Comprobar acceso guardado")
                             }
-                        if (state.account != null || state.phase == AccessPhase.UNREACHABLE)
-                            TextButton(onClick = { repository.logout(forgetAccount = true) }, enabled = !state.busy,
+                        if (state.account != null || !returning && state.phase == AccessPhase.UNREACHABLE)
+                            TextButton(onClick = {
+                                if (returning) changeProfile = true else repository.logout(forgetAccount = true)
+                            }, enabled = !state.busy,
                                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Usar otra cuenta") }
                     }
                 }

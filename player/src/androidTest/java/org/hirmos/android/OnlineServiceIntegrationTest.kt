@@ -10,6 +10,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
+import org.hirmos.android.downloads.ownerKey
+import org.hirmos.android.offline.LocalPhase
 import org.hirmos.android.network.*
 import org.hirmos.android.online.*
 import org.hirmos.android.playback.PlaybackService
@@ -151,6 +153,22 @@ class OnlineServiceIntegrationTest {
             controlRenderer("play", 1, "playing")
             controlRenderer("next", 2, "playing")
             controlRenderer("previous", 1, "playing")
+            val originalProfile = Bundle().apply { putString("owner", access.ownerKey()) }
+            command(controller, PlaybackService.OPEN_DOWNLOADS, originalProfile)
+            await("Offline selection leaves a distant renderer in charge") {
+                app.offline.state.value.phase == LocalPhase.LOCAL && app.online.authenticatedAccess.value == null &&
+                    reduced.value?.owner == otherId && reduced.value?.status == "playing" && !phone.isPlaying
+            }
+            val staleClaim = onMain { remoteController.sendCustomCommand(
+                SessionCommand(PlaybackService.ONLINE_CLAIM, Bundle.EMPTY), Bundle.EMPTY) }
+            assertTrue(staleClaim.get(10, TimeUnit.SECONDS).resultCode < 0)
+            command(controller, PlaybackService.REQUEST_ONLINE)
+            await("Revalidation follows, rather than replaces, the active renderer") {
+                val live = app.onlinePlayback.state.value
+                app.offline.state.value.phase == LocalPhase.STANDARD && live.connected && !live.ownsAudio &&
+                    !live.playing && !live.busy && live.snapshot?.owner == otherId &&
+                    live.snapshot?.queueRevision == renderer.queueRevision && live.snapshot?.anchor?.epoch == renderer.anchor.epoch
+            }
             command(controller, PlaybackService.ONLINE_CLAIM)
             await("Explicit return to Android") { app.onlinePlayback.state.value.ownsAudio && app.onlinePlayback.state.value.playing && !app.onlinePlayback.state.value.busy }
             command(controller, PlaybackService.SELECT_ALBUM, Bundle().apply { putString("albumId", album.id) })
@@ -195,10 +213,26 @@ class OnlineServiceIntegrationTest {
                 val state = app.onlinePlayback.state.value
                 !state.busy && !state.playing && state.positionMs in (start - 500)..(start + 500)
             }
+            val held = requireNotNull(app.onlinePlayback.state.value.snapshot)
+            command(controller, PlaybackService.OPEN_DOWNLOADS, originalProfile)
+            await("The device gives up only its own lease and preserves the paused queue") {
+                val now = reduced.value
+                app.offline.state.value.phase == LocalPhase.LOCAL && now != null && now.owner == null &&
+                    now.status == "paused" && now.queue == held.queue && now.repeat == held.repeat
+            }
+            // No Activity remains to finish the transition on our behalf.
+            command(controller, PlaybackService.REQUEST_ONLINE)
+            await("Validated retained credentials") { app.online.authenticatedAccess.value != null }
+            command(controller, PlaybackService.FINISH_RETURN)
+            await("No implicit claim or playback on reconnect") {
+                val live = app.onlinePlayback.state.value
+                live.connected && live.snapshot?.queue == held.queue && live.snapshot?.owner == null &&
+                    !live.ownsAudio && !live.playing && !pausedController.isPlaying
+            }
         } finally {
             onMain { remote?.close() }; scope.cancel()
             controller?.let { player ->
-                command(player, PlaybackService.LOCAL_SAMPLES)
+                if (app.offline.state.value.phase == LocalPhase.STANDARD) command(player, PlaybackService.LOCAL_SAMPLES)
                 onMain { player.release() }
             }
             screen?.close()

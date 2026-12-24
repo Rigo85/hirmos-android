@@ -22,14 +22,14 @@ import kotlinx.coroutines.delay
 import org.hirmos.android.downloads.*
 import org.hirmos.android.network.ArtworkRef
 
-private enum class DownloadView(val label: String) {
+internal enum class DownloadView(val label: String) {
     SAVES("Transferencias"), ALBUMS("Álbumes"), ARTISTS("Artistas"), SONGS("Canciones")
 }
 
-private data class LocalRow(val id: String, val title: String, val subtitle: String, val tracks: List<Original>,
+internal data class LocalRow(val id: String, val title: String, val subtitle: String, val tracks: List<Original>,
     val saved: LocalSelection? = null)
 
-private fun Inventory.rows(view: DownloadView, term: String): List<LocalRow> {
+internal fun Inventory.rows(view: DownloadView, term: String): List<LocalRow> {
     fun Original.matches() = term.isEmpty() || title.contains(term, true) || artist.contains(term, true) || album.contains(term, true)
     if (view == DownloadView.SAVES) return selections.filter { selection ->
         selection.info.title.contains(term, true) || selection.songs.any { it.matches() }
@@ -40,17 +40,21 @@ private fun Inventory.rows(view: DownloadView, term: String): List<LocalRow> {
     val albums = view == DownloadView.ALBUMS
     return ready.groupBy { if (albums) it.albumId else it.artistId }.map { (id, items) ->
         val name = if (albums) items.first().album else items.first().artist
+        // Independent requests can be older than the full album. Preserve its explicit track order.
+        val order = if (albums && id != null) byKey["album:" + id]?.songs
+            ?.mapIndexed { index, original -> original.ref to index }?.toMap() else null
         LocalRow(id ?: "?", name.takeIf { id != null && it.isNotBlank() } ?: "Sin identificar",
-            songCount(items.size), items)
+            songCount(items.size), if (order == null) items else items.sortedBy { order[it.ref] ?: Int.MAX_VALUE })
     }.sortedBy { it.title.lowercase() }
 }
 
 @Composable
-private fun DownloadTabs(view: DownloadView, onChange: (DownloadView) -> Unit) {
+internal fun DownloadTabs(view: DownloadView, offline: Boolean = false, onChange: (DownloadView) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val columns = if (maxWidth / LocalDensity.current.fontScale >= 310.dp) 4 else 2
+        val tabs = DownloadView.entries.filter { !offline || it != DownloadView.SAVES }
+        val columns = if (maxWidth / LocalDensity.current.fontScale >= 310.dp || offline) tabs.size else 2
         Column {
-            DownloadView.entries.chunked(columns).forEach { group ->
+            tabs.chunked(columns).forEach { group ->
                 Row {
                     group.forEach { option ->
                         val selected = view == option
@@ -105,6 +109,7 @@ internal fun DownloadScreen(modifier: Modifier) {
                             }
                         }
                     }
+                    ReportNote(actions.owner)
                     if (inventory == null && !state.busy)
                         TextButton(onClick = actions.controller::verify) { Text("Volver a leer los archivos") }
                     if (inventory != null && inventory.selections.isEmpty()) {

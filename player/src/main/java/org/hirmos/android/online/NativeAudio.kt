@@ -21,6 +21,7 @@ import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import org.hirmos.android.network.*
+import org.hirmos.android.offline.OriginalResolver
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.UUID
@@ -106,9 +107,11 @@ class AuthenticatedMediaSource(context: Context, private val allowLabHttp: Boole
             requests[uri.toString()]?.speculative == true
         }
     }
-    val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, streams))
+    internal val originals = OriginalResolver()
+    val factory = DefaultMediaSourceFactory(ResolvingDataSource.Factory(DefaultDataSource.Factory(context, streams), originals))
         .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(2) {
             override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                if (info.loadEventInfo.dataSpec.uri.scheme == OriginalResolver.SCHEME) return C.TIME_UNSET
                 if (info.exception is PreloadDataSource.InvalidPreload) return C.TIME_UNSET
                 val code = (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                 if (code != null && !HirmosHttp.recoverable(code)) return C.TIME_UNSET

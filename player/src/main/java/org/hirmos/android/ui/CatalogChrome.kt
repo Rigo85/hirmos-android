@@ -152,6 +152,8 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                             }
                             HorizontalDivider(color = Line)
                             DropdownMenuItem(text = { Text("Descargas") }, onClick = showSaved)
+                            DropdownMenuItem(text = { Text("Escuchar sin conexión") },
+                                onClick = { menu = false; model.enterLocal(owner) })
                             DropdownMenuItem(text = { Text("Actualizar") }, enabled = available && state.destination != Destination.SEARCH,
                                 onClick = { menu = false; repository.loadPage(refresh = true) })
                             DropdownMenuItem(text = { Text("Muestras") }, onClick = { menu = false; samples() })
@@ -160,6 +162,7 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                     }
                     if (saved) {
                         Text("Descargas", fontSize = 21.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { model.enterLocal(owner) }) { Text("Sin conexión") }
                         TextButton(enabled = !local.busy && !local.scheduled, onClick = downloads::verify) { Text("Verificar") }
                     } else LibrarySearch(query, field, available) {
                         if (query.text.toString() != it) query.setTextAndPlaceCursorAtEnd(it)

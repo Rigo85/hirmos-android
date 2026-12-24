@@ -23,6 +23,7 @@ import okhttp3.Cookie
 import okhttp3.OkHttpClient
 import org.hirmos.android.downloads.*
 import org.hirmos.android.network.*
+import org.hirmos.android.offline.Heard
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -56,6 +57,25 @@ class OriginalDownloadIntegrationTest {
             val album = http.album(access, http.albums(access, null).albums.first().id)
             test(access, album)
         } finally { http.logout(access) }
+    }
+
+    @Test fun offlineReceiptsAreIdempotentAndProtectBothReportAndExecutionIds() = fixture { access, album ->
+        val http = HirmosHttp(true)
+        val now = System.currentTimeMillis()
+        val first = Heard(UUID.randomUUID().toString(), UUID.randomUUID().toString(),
+            album.tracks[0].id, now - 15_000, now - 10_000, 5_000)
+        val second = first.copy(id = UUID.randomUUID().toString(), at = now - 5_000)
+        val batch = listOf(first, second)
+        repeat(2) {
+            val ack = http.offline(access, batch)
+            assertEquals(batch.map { it.id }, ack.accepted)
+            assertTrue(ack.rejected.isEmpty())
+        }
+        val changed = first.copy(heardMs = 1000)
+        val wrongSong = second.copy(id = UUID.randomUUID().toString(), reference = album.tracks[1].id)
+        val ack = http.offline(access, listOf(changed, wrongSong, second))
+        assertEquals(listOf(second.id), ack.accepted)
+        assertEquals(mapOf(changed.id to "ID_CONFLICT", wrongSong.id to "ID_CONFLICT"), ack.rejected)
     }
 
     @Test fun completeFilesSurviveARestartAndOnlyTheInterruptedOneDownloadsAgain() = fixture { access, album ->

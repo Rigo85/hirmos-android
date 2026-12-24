@@ -197,6 +197,16 @@ internal class DownloadController(
         if (token == null || token == entry.token) stop(entry)
     }
 
+    /** Called after revoking the in-memory credential. Wait until the writer has actually stopped. */
+    suspend fun quiesce() {
+        val active = run
+        if (active != null) {
+            stop(active)
+            active.job?.join()
+        }
+        serial.withLock { }
+    }
+
     private fun stop(entry: Run) {
         if (run !== entry) return
         run = null
