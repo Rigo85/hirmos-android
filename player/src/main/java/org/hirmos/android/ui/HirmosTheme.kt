@@ -94,7 +94,7 @@ private fun solid(name: String, drawing: PathBuilder.() -> Unit) =
     ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
         path(fill = SolidColor(Color.White), pathBuilder = drawing)
     }.build()
-private fun outline(name: String, drawing: PathBuilder.() -> Unit) =
+internal fun outline(name: String, drawing: PathBuilder.() -> Unit) =
     ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
         path(fill = null, stroke = SolidColor(Color.White), strokeLineWidth = 1.8f,
             strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round, pathBuilder = drawing)

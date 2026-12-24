@@ -130,9 +130,9 @@ fun HirmosLab(model: PlaybackViewModel, closeView: () -> Unit, connectOnline: ()
 }
 
 @Composable
-internal fun Eyebrow(text: String) {
-    Text(text, color = Amber, fontSize = 10.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold,
-        maxLines = 1, overflow = TextOverflow.Ellipsis)
+internal fun Eyebrow(text: String, maxLines: Int = 1) {
+    Text(text, color = Amber, fontSize = 10.sp, letterSpacing = 1.5.sp, lineHeight = 15.sp, fontWeight = FontWeight.Bold,
+        maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable

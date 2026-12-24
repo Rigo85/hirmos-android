@@ -8,6 +8,17 @@
     },
     "expiresAt": "2030-01-01T00:00:00.000Z"
   },
+  "habitMetrics": {
+    "listenedMs": 90000,
+    "playStarts": 3,
+    "qualifiedPlays": 2,
+    "importedPlays": 1,
+    "completions": 1,
+    "skips": 0,
+    "trackCount": 1,
+    "lastPlayedAt": "2026-01-02T18:00:00.000Z",
+    "estimated": false
+  },
   "artist": {
     "id": "artist-reference",
     "name": "Artista de prueba",
@@ -44,6 +55,33 @@
         "favorite": false
       }
     ]
+  },
+  "stats": { "albums": 1, "artists": 1, "tracks": 1, "genres": 0, "ready": true, "syncedAt": null },
+  "lyrics": {
+    "availability": "available",
+    "adjustmentMs": 250,
+    "lyrics": [
+      { "displayArtist": null, "displayTitle": null, "language": null, "synced": false,
+        "lines": [{ "text": "Primera señal", "startMs": null }] },
+      { "displayArtist": null, "displayTitle": null, "language": "es", "synced": true,
+        "lines": [
+          { "text": "Comienza", "startMs": 0 },
+          { "text": "Primera señal", "startMs": 1500, "words": [
+            { "text": "Primera ", "startMs": 1500, "endMs": 2100 },
+            { "text": "señal", "startMs": 2100, "endMs": null }
+          ] },
+          { "text": "Interludio", "startMs": null }
+        ] }
+    ]
+  },
+  "selectItem": {
+    "commandId": "50000000-0000-4000-8000-000000000002",
+    "expectedRevision": 1,
+    "expectedQueueRevision": 1,
+    "currentQueueItemId": "20000000-0000-4000-8000-000000000001",
+    "playbackInstanceId": "40000000-0000-4000-8000-000000000001",
+    "expectedStatus": "playing",
+    "operation": { "action": "select", "itemId": "20000000-0000-4000-8000-000000000002" }
   },
   "ended": {
     "commandId": "50000000-0000-4000-8000-000000000001",

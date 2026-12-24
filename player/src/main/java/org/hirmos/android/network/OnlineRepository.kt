@@ -6,14 +6,45 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.hirmos.android.data.AccessStore
 
 enum class AccessPhase { INITIAL, LOGIN, READY, UNREACHABLE }
+enum class Destination { HOME, SEARCH, LIBRARY }
+enum class LibrarySection { ALBUMS, ARTISTS, TRACKS, GENRES }
+
+sealed interface Detail {
+    val key: Long
+    data class Album(override val key: Long, val album: RemoteAlbum, val focus: String?) : Detail
+    data class Artist(override val key: Long, val info: ArtistDetail, val songs: SongPage?,
+        val songError: String? = null) : Detail
+    data class Style(override val key: Long, val genre: GenreDetail) : Detail
+    data class Recent(override val key: Long, val page: SongPage) : Detail
+    data class Listening(override val key: Long, val page: Habits) : Detail
+}
+
 data class OnlineState(
     val phase: AccessPhase = AccessPhase.INITIAL, val server: String = "", val account: Account? = null,
     val busy: Boolean = false, val message: String? = null, val retryAt: Long = 0,
     val albums: List<RemoteAlbum> = emptyList(), val nextCursor: String? = null, val libraryLoaded: Boolean = false,
-    val album: RemoteAlbum? = null, val focusTrackId: String? = null,
-    val results: LibraryResults? = null, val artistResults: LibraryResults? = null,
-)
-data class LibraryResults(val term: String, val page: SearchPage, val artist: ArtistCard? = null)
+    val destination: Destination = Destination.HOME, val section: LibrarySection = LibrarySection.ALBUMS,
+    val withAlbums: Boolean = false, val artists: ArtistPage? = null, val songs: SongPage? = null,
+    val genres: List<Genre>? = null, val home: LibraryHome? = null, val results: LibraryResults? = null,
+    val history: List<Detail> = emptyList(), val catalogRevision: Long = 0,
+) {
+    val detail get() = history.lastOrNull()
+    val album get() = (detail as? Detail.Album)?.album
+    val focusTrackId get() = (detail as? Detail.Album)?.focus
+    val artistResults get() = detail as? Detail.Artist
+    val loaded get() = when (destination) {
+        Destination.HOME -> home != null
+        Destination.SEARCH -> true
+        Destination.LIBRARY -> when (section) {
+            LibrarySection.ALBUMS -> libraryLoaded
+            LibrarySection.ARTISTS -> artists != null
+            LibrarySection.TRACKS -> songs != null
+            LibrarySection.GENRES -> genres != null
+        }
+    }
+    fun push(page: Detail) = copy(history = history.takeLast(11) + page)
+}
+data class LibraryResults(val term: String, val page: SearchPage)
 
 /** One account generation at a time. Destroying a screen cannot own or revoke a session. */
 class OnlineRepository(private val gateway: OnlineGateway, private val store: AccessStore,
@@ -24,6 +55,15 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     private val credential = MutableStateFlow<AccessRecord?>(null)
     // Internal service input only; never placed in UI state, Bundles or logs.
     val authenticatedAccess = credential.asStateFlow()
+    internal var artworkPool = ArtworkPool(scope, ::artwork)
+        private set
+
+    private fun replaceAccess(access: AccessRecord?) {
+        artworkPool.close()
+        artworkPool = ArtworkPool(scope, ::artwork)
+        credential.value = access
+    }
+
     private var record: AccessRecord? = null
     private var work: Job? = null
     private var generation = 0L
@@ -58,7 +98,7 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
             currentCoroutineContext().ensureActive()
             storage { store.write(result) }
             record = result
-            credential.value = result
+            replaceAccess(result)
             mutable.value = OnlineState(phase = AccessPhase.READY, server = result.server, account = result.session.account, busy = true)
         }
     }
@@ -73,21 +113,92 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         if (session.expiresAt <= System.currentTimeMillis()) throw OnlineFailure(OnlineFailure.Kind.SESSION)
         val renewed = AccessRecord(access.server, session, access.cookie)
         storage { store.write(renewed) }; record = renewed
-        credential.value = renewed
+        replaceAccess(renewed)
         mutable.value = mutable.value.copy(phase = AccessPhase.READY, server = renewed.server, account = session.account)
     }
-    fun loadAlbums(more: Boolean = false) {
-        if (state.value.phase != AccessPhase.READY || state.value.retryAt > now()) return
-        val cursor = if (more) state.value.nextCursor ?: return else null
+    private fun ready() = state.value.phase == AccessPhase.READY && !state.value.busy && state.value.retryAt <= now()
+    private fun validateCursor(cursor: String?, next: String?) {
+        if (next != null && (next == cursor || next.isBlank())) throw OnlineFailure(OnlineFailure.Kind.RESPONSE)
+    }
+
+    fun navigate(destination: Destination, section: LibrarySection = state.value.section) {
+        if (!ready()) return
+        val before = state.value
+        mutable.value = before.copy(destination = destination, section = section, history = emptyList(), message = null)
+        if (destination == Destination.HOME && before.home != null) loadPage()
+    }
+    fun back(): Boolean {
+        val before = state.value
+        if (before.phase != AccessPhase.READY) return false
+        // Leaving a read-only page must never cancel session renewal or playback.
+        if (before.busy) return true
+        mutable.value = when {
+            before.detail != null -> before.copy(history = before.history.dropLast(1), message = null)
+            before.destination != Destination.HOME -> before.copy(destination = Destination.HOME, message = null)
+            else -> return false
+        }
+        return true
+    }
+    fun loadPage(more: Boolean = false, filter: Boolean = state.value.withAlbums, refresh: Boolean = false) {
+        if (!ready() || state.value.detail != null) return
+        val before = state.value
         submit {
-            val page = gateway.albums(requireNotNull(record), cursor)
+            val access = requireNotNull(credential.value)
+            val result = when (before.destination) {
+                Destination.HOME -> before.copy(home = gateway.home(access))
+                Destination.SEARCH -> return@submit
+                Destination.LIBRARY -> when (before.section) {
+                    LibrarySection.ALBUMS -> {
+                        val cursor = if (more) before.nextCursor ?: return@submit else null
+                        val page = gateway.albums(access, cursor)
+                        validateCursor(cursor, page.nextCursor)
+                        val albums = (if (more) before.albums else emptyList()) + page.albums
+                        before.copy(albums = albums.distinctBy { it.id }, nextCursor = page.nextCursor, libraryLoaded = true)
+                    }
+                    LibrarySection.ARTISTS -> {
+                        if (more && before.withAlbums != filter) return@submit
+                        val cursor = if (more) before.artists?.nextCursor ?: return@submit else null
+                        val page = gateway.artists(access, cursor, filter)
+                        validateCursor(cursor, page.nextCursor)
+                        val artists = (if (more) before.artists?.artists.orEmpty() else emptyList()) + page.artists
+                        before.copy(artists = page.copy(artists = artists.distinctBy { it.id }), withAlbums = filter)
+                    }
+                    LibrarySection.TRACKS -> {
+                        val cursor = if (more) before.songs?.nextCursor ?: return@submit else null
+                        val page = gateway.songs(access, cursor)
+                        validateCursor(cursor, page.nextCursor)
+                        val songs = (if (more) before.songs?.tracks.orEmpty() else emptyList()) + page.tracks
+                        before.copy(songs = page.copy(tracks = songs.distinctBy { it.id }))
+                    }
+                    LibrarySection.GENRES -> before.copy(genres = gateway.genres(access))
+                }
+            }
             currentCoroutineContext().ensureActive()
-            // A repeated cursor must not create an endless pagination loop.
-            if (page.nextCursor != null && page.nextCursor == cursor) throw OnlineFailure(OnlineFailure.Kind.RESPONSE)
-            val albums = if (more) (state.value.albums + page.albums).distinctBy { it.id } else page.albums
-            mutable.value = mutable.value.copy(albums = albums, nextCursor = page.nextCursor, libraryLoaded = true)
+            mutable.value = result.copy(message = null, busy = true,
+                catalogRevision = before.catalogRevision + if (refresh) 1 else 0)
         }
     }
+    suspend fun artwork(key: ArtworkKey, tag: String?): ArtworkReply {
+        val access = credential.value ?: return ArtworkReply.Absent
+        val image = gateway.artwork(access, key, tag)
+        currentCoroutineContext().ensureActive()
+        return if (credential.value === access) image else ArtworkReply.Absent
+    }
+    suspend fun stats(): LibraryStats? {
+        val access = credential.value ?: return null
+        return try { gateway.stats(access)?.takeIf { credential.value === access } }
+            catch (_: OnlineFailure) { null } // Counts are optional. Never claim there are zero items on failure.
+    }
+    private suspend fun <T> authorized(load: suspend (AccessRecord) -> T): T {
+        val access = credential.value ?: throw OnlineFailure(OnlineFailure.Kind.SESSION)
+        val result = load(access)
+        currentCoroutineContext().ensureActive()
+        if (credential.value !== access) throw OnlineFailure(OnlineFailure.Kind.SESSION)
+        return result
+    }
+    suspend fun lyrics(track: String) = authorized { gateway.lyrics(it, track) }
+    suspend fun lookup(ids: List<String>) = authorized { gateway.lookup(it, ids.distinct()) }
+
     suspend fun previewTrack(id: String): RemoteTrack? {
         val access = credential.value ?: return null
         return try {
@@ -100,36 +211,102 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
 
     fun search(query: String) {
         val term = query.trim()
-        if (term.length in 1..200) fetchResults(term, null, null)
-    }
-    fun openArtist(artist: ArtistCard) {
-        val results = state.value.results ?: return
-        if (artist in results.page.artists) fetchResults(results.term, artist, null)
-    }
-    fun moreResults() {
-        val results = state.value.artistResults ?: state.value.results ?: return
-        if (results.page.nextCursor != null) fetchResults(results.term, results.artist, results.page)
-    }
-    private fun fetchResults(term: String, artist: ArtistCard?, previous: SearchPage?) {
-        if (state.value.phase != AccessPhase.READY || state.value.retryAt > now() || state.value.album != null) return
-        submit {
-            val access = requireNotNull(credential.value)
-            val cursor = previous?.nextCursor
-            val page = if (artist == null) gateway.search(access, term, cursor)
-                else gateway.artistTracks(access, artist.id, cursor)
-            currentCoroutineContext().ensureActive()
-            if (page.nextCursor != null && page.nextCursor == cursor) throw OnlineFailure(OnlineFailure.Kind.RESPONSE)
-            val results = LibraryResults(term, previous?.append(page) ?: page, artist)
-            mutable.value = if (artist == null) mutable.value.copy(results = results, artistResults = null)
-                else mutable.value.copy(artistResults = results)
+        if (term.length in 1..200 && ready()) {
+            navigate(Destination.SEARCH)
+            fetchResults(term, null)
         }
     }
-    fun closeResults() {
-        if (state.value.busy) return
-        mutable.value = if (state.value.artistResults != null) mutable.value.copy(artistResults = null, message = null)
-            else mutable.value.copy(results = null, message = null)
+    fun openGenre(genre: Genre) {
+        if (state.value.genres?.contains(genre) == true) fetchGenre(genre.name)
     }
-
+    fun openRecent(more: Boolean = false) {
+        if (!ready()) return
+        val previous = (state.value.detail as? Detail.Recent)?.takeIf { more }
+        val cursor = if (more) previous?.page?.nextCursor ?: return else null
+        submit {
+            val page = gateway.recent(requireNotNull(credential.value), cursor)
+            currentCoroutineContext().ensureActive()
+            validateCursor(cursor, page.nextCursor)
+            mutable.value = if (previous == null) state.value.push(Detail.Recent(generation, page))
+                else state.value.copy(history = state.value.history.dropLast(1) +
+                    previous.copy(page = SongPage((previous.page.tracks + page.tracks).distinctBy { it.id }, page.nextCursor)))
+        }
+    }
+    fun openHabits(query: HabitQuery = HabitQuery(), more: Boolean = false) {
+        if (!ready()) return
+        val previous = state.value.detail as? Detail.Listening
+        val cursor = if (more) previous?.page?.takeIf { it.query == query }?.nextCursor ?: return else null
+        submit {
+            val page = gateway.habits(requireNotNull(credential.value), query, cursor)
+            currentCoroutineContext().ensureActive()
+            validateCursor(cursor, page.nextCursor)
+            val detail = if (more && previous != null) previous.copy(page = previous.page.append(page))
+                else Detail.Listening(generation, page)
+            mutable.value = if (previous == null) state.value.push(detail)
+                else state.value.copy(history = state.value.history.dropLast(1) + detail)
+        }
+    }
+    fun openArtistGenre(reference: String) {
+        if (state.value.artistResults?.info?.genreLinks?.containsValue(reference) == true) fetchGenre(reference)
+    }
+    private fun fetchGenre(name: String) {
+        if (!ready()) return
+        submit {
+            val page = gateway.genre(requireNotNull(credential.value), name)
+            currentCoroutineContext().ensureActive()
+            mutable.value = state.value.push(Detail.Style(generation, page))
+        }
+    }
+    fun openArtist(artist: ArtistCard) = openArtist(artist.id)
+    fun openArtist(id: String) {
+        if (!ready()) return
+        submit {
+            val access = requireNotNull(credential.value)
+            val artist = gateway.artist(access, id)
+            currentCoroutineContext().ensureActive()
+            // Use the canonical reference chosen by Hirmos, even if we came from a variant.
+            val detail = Detail.Artist(generation, artist, null)
+            val result = loadArtistSongs(access, detail)
+            currentCoroutineContext().ensureActive()
+            mutable.value = state.value.push(result)
+        }
+    }
+    private suspend fun loadArtistSongs(access: AccessRecord, artist: Detail.Artist): Detail.Artist {
+        val cursor = artist.songs?.nextCursor
+        return try {
+            val page = gateway.artistTracks(access, artist.info.artist.id, cursor)
+            validateCursor(cursor, page.nextCursor)
+            val tracks = (artist.songs?.tracks.orEmpty() + page.tracks).distinctBy { it.id }
+            artist.copy(songs = SongPage(tracks, page.nextCursor), songError = null)
+        } catch (e: OnlineFailure) {
+            currentCoroutineContext().ensureActive()
+            if (e.kind in setOf(OnlineFailure.Kind.ACCOUNT_CHANGED, OnlineFailure.Kind.SESSION)) throw e
+            mutable.value = state.value.copy(retryAt = now() + e.retryAfterMs)
+            artist.copy(songError = e.userMessage)
+        }
+    }
+    fun moreArtistSongs() {
+        val artist = state.value.artistResults ?: return
+        if (!ready() || (artist.songs != null && artist.songs.nextCursor == null)) return
+        submit {
+            val result = loadArtistSongs(requireNotNull(credential.value), artist)
+            currentCoroutineContext().ensureActive()
+            mutable.value = state.value.copy(history = state.value.history.dropLast(1) + result)
+        }
+    }
+    fun moreResults() {
+        val results = state.value.results ?: return
+        if (ready() && results.page.nextCursor != null) fetchResults(results.term, results.page)
+    }
+    private fun fetchResults(term: String, previous: SearchPage?) {
+        submit {
+            val cursor = previous?.nextCursor
+            val page = gateway.search(requireNotNull(credential.value), term, cursor)
+            currentCoroutineContext().ensureActive()
+            validateCursor(cursor, page.nextCursor)
+            mutable.value = mutable.value.copy(results = LibraryResults(term, previous?.append(page) ?: page))
+        }
+    }
     fun openAlbum(id: String, focusTrackId: String? = null) {
         if (state.value.phase != AccessPhase.READY || state.value.retryAt > now()) return
         submit {
@@ -139,13 +316,12 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
                 mutable.value = mutable.value.copy(message = "El álbum cambió. Actualiza los resultados para volver a elegir.")
                 return@submit
             }
-            mutable.value = mutable.value.copy(album = album, focusTrackId = focusTrackId)
+            mutable.value = state.value.push(Detail.Album(generation, album, focusTrackId))
         }
     }
-    fun closeAlbum() { if (!state.value.busy) mutable.value = mutable.value.copy(album = null, focusTrackId = null, message = null) }
 
     fun logout(forgetAccount: Boolean = false) {
-        credential.value = null
+        replaceAccess(null)
         submit(replace = true) {
             // Join the cancelled writer first. A late login can never undo logout.
             val previous = try { storage { store.read() } ?: record }
@@ -166,9 +342,8 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         val retained = record?.withoutToken()
         // Remove credentials from memory even if disk persistence fails. It is not a valid online session.
         record = retained
-        credential.value = null
-        mutable.value = mutable.value.copy(phase = AccessPhase.LOGIN, albums = emptyList(), nextCursor = null,
-            libraryLoaded = false, album = null, focusTrackId = null, results = null, artistResults = null)
+        replaceAccess(null)
+        mutable.value = OnlineState(phase = AccessPhase.LOGIN, server = state.value.server, account = retained?.session?.account, busy = true)
         storage { store.write(retained) }
     }
     private fun submit(replace: Boolean = false, action: suspend () -> Unit) {

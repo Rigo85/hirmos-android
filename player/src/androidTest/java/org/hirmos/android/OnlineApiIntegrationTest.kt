@@ -30,6 +30,23 @@ class OnlineApiIntegrationTest {
             val album = http.album(access, page.albums.first().id)
             assertTrue(album.tracks.isNotEmpty())
             assertEquals(album.songCount, album.tracks.size)
+            assertTrue(requireNotNull(http.stats(access)).tracks >= album.songCount)
+            assertTrue(http.home(access).added.isNotEmpty())
+            http.recent(access, null)
+            for (kind in HabitKind.entries) {
+                val query = HabitQuery(kind)
+                assertEquals(query, http.habits(access, query, null).query)
+            }
+            assertTrue(http.songs(access, null).tracks.isNotEmpty())
+            val artists = http.artists(access, null, withAlbums = true)
+            assertTrue(artists.artists.isNotEmpty() && artists.artists.all { it.albumCount > 0 })
+            val artist = http.artist(access, artists.artists.first().id)
+            assertTrue(artist.albums.isNotEmpty())
+            assertTrue(http.artistTracks(access, artist.artist.id, null).tracks.isNotEmpty())
+            http.genres(access).firstOrNull()?.let { assertEquals(it.name, http.genre(access, it.name).name) }
+            val refs = album.tracks.map { it.id }.take(10)
+            assertEquals(refs.toSet(), http.lookup(access, refs).found.keys)
+            assertTrue(http.lyrics(access, refs.first()).lines.isNotEmpty())
         } finally { http.logout(access) }
         try { http.session(access); fail("Revoked session was accepted") }
         catch (error: OnlineFailure) { assertEquals(OnlineFailure.Kind.SESSION, error.kind) }

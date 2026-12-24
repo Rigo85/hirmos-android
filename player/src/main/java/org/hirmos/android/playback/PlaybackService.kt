@@ -22,6 +22,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import org.hirmos.android.HirmosApplication
 import org.hirmos.android.MainActivity
+import org.hirmos.android.R
 import org.hirmos.android.data.PlaybackCheckpoint
 import org.hirmos.android.data.PlaybackModeStore
 import org.hirmos.android.BuildConfig
@@ -43,7 +44,7 @@ class PlaybackService : MediaSessionService() {
     private var coordinator: OnlineCoordinator? = null
     private var metrics: PlaybackMetrics? = null
     private var connecting: Job? = null
-    private var albumRequest: Job? = null
+    private var selectionRequest: Job? = null
     private var installedAccess: AccessRecord? = null
     private val app get() = application as HirmosApplication
     private var session: MediaSession? = null
@@ -66,7 +67,7 @@ class PlaybackService : MediaSessionService() {
         modeStore = PlaybackModeStore(this)
         mediaSource = AuthenticatedMediaSource(this, BuildConfig.ALLOW_LAB_HTTP)
         val builder = DefaultPreloadManager.Builder(this) {
-            DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(6_000L)
+            DefaultPreloadManager.PreloadStatus.specifiedRangeLoaded(NEXT_AUDIO_MS)
         }.setMediaSourceFactory(mediaSource.factory)
         preload = builder.build()
         player = builder.buildExoPlayer(ExoPlayer.Builder(this).setMaxSeekToPreviousPositionMs(3_000)).apply {
@@ -114,7 +115,11 @@ class PlaybackService : MediaSessionService() {
                 }
             })
         }
-        facade = CoordinatedPlayer(player, { onlineRequested }, { coordinator }, app.onlinePlayback)
+        val artwork = SessionArtwork(serviceScope) { resources.openRawResource(R.raw.hirmos_cover).use { it.readBytes() } }
+        facade = CoordinatedPlayer(player, { onlineRequested }, { coordinator }, app.onlinePlayback,
+            { app.online.artworkPool.takeIf { installedAccess != null && installedAccess === app.online.authenticatedAccess.value } },
+            artwork)
+        setMediaNotificationProvider(DefaultMediaNotificationProvider(this).apply { setSmallIcon(R.drawable.hirmos_mark) })
         val activity = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         session = MediaSession.Builder(this, facade).setSessionActivity(activity)
@@ -127,7 +132,7 @@ class PlaybackService : MediaSessionService() {
                     try {
                         onlineRequested = modeStore.online()
                         if (onlineRequested) {
-                            app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true)
+                            app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, connecting = true)
                             app.online.initialize()
                         } else restoreLocal(checkpoint)
                         ready = true; restored.set(checkpoint); facade.refresh()
@@ -144,7 +149,7 @@ class PlaybackService : MediaSessionService() {
         serviceScope.launch { app.online.authenticatedAccess.collect { access ->
             if (ready && onlineRequested) {
                 if (access == null) {
-                    connecting?.cancel(); albumRequest?.cancel(); coordinator?.close(); coordinator = null
+                    connecting?.cancel(); selectionRequest?.cancel(); coordinator?.close(); coordinator = null
                     metrics = null; installedAccess = null; player.pause(); player.clearMediaItems()
                     app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, message = "Renueva el acceso online para continuar.")
                     facade.refresh()
@@ -188,15 +193,22 @@ class PlaybackService : MediaSessionService() {
                     withTimeout(15_000) { while (!ready) delay(20) }
                     when (customCommand.customAction) {
                         CONNECT_ONLINE -> {
+                            val automatic = args.getBoolean("restoreControl")
+                            if (automatic && (!onlineRequested || !app.onlinePlayback.state.value.automaticReconnect ||
+                                    installedAccess !== app.online.authenticatedAccess.value)) {
+                                future.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                                return@launch
+                            }
                             if (!onlineRequested) { saveCheckpoint(); modeStore.save(true); onlineRequested = true }
                             app.onlinePlayback.mutable.value = app.onlinePlayback.state.value.copy(active = true)
                             app.online.authenticatedAccess.value?.let {
-                                if (coordinator?.connected != true && connecting?.isActive != true) connectOnline(it)
+                                // Never replace a healthy coordinator, its audio buffer, or a handshake in progress.
+                                if (coordinator?.active != true && connecting?.isActive != true) connectOnline(it)
                             }
                             facade.refresh()
                         }
                         LOCAL_SAMPLES -> {
-                            connecting?.cancelAndJoin(); albumRequest?.cancelAndJoin()
+                            connecting?.cancelAndJoin(); selectionRequest?.cancelAndJoin()
                             val old = coordinator
                             try { old?.detach() } finally {
                                 old?.close()
@@ -206,42 +218,10 @@ class PlaybackService : MediaSessionService() {
                             val checkpoint = withContext(Dispatchers.IO) { checkpoints.load().get() }
                             restoreLocal(checkpoint); app.onlinePlayback.mutable.value = OnlinePlaybackState(); facade.refresh()
                         }
-                        SELECT_TRACK -> {
-                            val id = requireNotNull(args.getString("trackId"))
-                            albumRequest?.cancel()
-                            val target = coordinator
-                            if (target?.connected == true && onlineRequested && app.online.authenticatedAccess.value != null)
-                                target.selectTrack(id)
-                            else showOnlineMessage("Reconecta el reproductor antes de elegir una canción.")
-                        }
-                        SELECT_ALBUM -> {
-                            val access = app.online.authenticatedAccess.value ?: error("No authenticated access")
-                            val id = requireNotNull(args.getString("albumId")).also { require(it.length in 1..2048) }
-                            val trackId = args.getString("trackId")?.also { require(it.length in 1..2048) }
-                            val index = args.getInt("index", 0)
-                            val target = coordinator
-                            albumRequest?.cancel()
-                            albumRequest = serviceScope.launch {
-                                try {
-                                    val album = HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).album(access, id)
-                                    withTimeout(12_000) { while (app.onlinePlayback.state.value.busy) delay(20) }
-                                    ensureActive()
-                                    if (installedAccess?.cookie != access.cookie || installedAccess?.server != access.server || !onlineRequested || coordinator !== target) return@launch
-                                    // The library may have changed between opening the album and pressing play.
-                                    val start = album.startIndex(trackId, index)
-                                    when {
-                                        target?.connected != true -> showOnlineMessage("Reconecta el reproductor antes de elegir una canción.")
-                                        start == null -> showOnlineMessage("El álbum cambió. Vuelve a abrirlo para elegir la canción.")
-                                        else -> target.selectAlbum(album, start)
-                                    }
-                                } catch (_: TimeoutCancellationException) {
-                                    showOnlineMessage("El reproductor sigue ocupado. Vuelve a elegir la canción.")
-                                } catch (e: CancellationException) { throw e }
-                                catch (_: Exception) { showOnlineMessage("No pudimos preparar el álbum. Intenta nuevamente.") }
-                            }
-                        }
+                        SELECT_TRACK, SELECT_QUEUE_ITEM, SELECT_LIST, SELECT_ALBUM -> prepareSelection(customCommand.customAction, args)
                         ONLINE_CONTROL -> coordinator?.control(requireNotNull(args.getString("action")),
-                            if (args.containsKey("position")) args.getLong("position") else null)
+                            if (args.containsKey("position")) args.getLong("position") else null,
+                            args.getBundle("remote")?.remoteTarget())
                         ONLINE_CLAIM -> {
                             val target = coordinator
                             if (target?.connected != true) {
@@ -254,6 +234,7 @@ class PlaybackService : MediaSessionService() {
                         }
                         ONLINE_REPEAT -> coordinator?.repeat(requireNotNull(args.getString("mode")))
                         CONFIRM_REPLACE -> coordinator?.confirmReplace()
+                        KEEP_QUEUE -> coordinator?.keepQueue()
                     }
                     future.set(SessionResult(SessionResult.RESULT_SUCCESS))
                 } catch (_: TimeoutCancellationException) {
@@ -284,6 +265,57 @@ class PlaybackService : MediaSessionService() {
                 MediaSession.MediaItemsWithStartPosition(LabCatalog.items(this@PlaybackService),
                     LabCatalog.ids.indexOf(checkpoint.mediaId), checkpoint.positionMs)
             }, mainExecutor)
+    }
+
+    /** The most recent tap supersedes pending metadata work. Progress reports must not eat a selection. */
+    private fun prepareSelection(action: String, args: Bundle) {
+        val access = app.online.authenticatedAccess.value ?: error("No authenticated access")
+        val target = coordinator
+        selectionRequest?.cancel()
+        if (target?.connected != true || !onlineRequested || installedAccess?.cookie != access.cookie ||
+            installedAccess?.server != access.server) {
+            showOnlineMessage("Reconecta el reproductor antes de elegir una canción.")
+            return
+        }
+        val choice = if (action == SELECT_QUEUE_ITEM) args.queueChoice() else null
+        val song = if (action == SELECT_LIST) args.songChoice() else null
+        val single = if (action == SELECT_TRACK) requireNotNull(args.getString("trackId")) else null
+        selectionRequest = serviceScope.launch {
+            try {
+                val album = if (action != SELECT_ALBUM) null else {
+                    val id = requireNotNull(args.getString("albumId")).also { require(it.length in 1..2048) }
+                    HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).album(access, id)
+                }
+                withTimeout(12_000) { while (app.onlinePlayback.state.value.busy) delay(20) }
+                ensureActive()
+                if (app.online.authenticatedAccess.value !== access || !onlineRequested || coordinator !== target) return@launch
+                when {
+                    !target.connected -> showOnlineMessage("Vuelve a conectar antes de elegir una canción.")
+                    choice != null -> target.selectQueueItem(choice)
+                    single != null -> target.selectTrack(single)
+                    song != null -> {
+                        val selection = song.resolve(app.online.state.value.detail)
+                        if (selection != null) target.selectContext(selection)
+                        else showOnlineMessage("La lista cambió. Vuelve a elegir la canción.")
+                    }
+                    album != null -> {
+                        // Refresh the album before using a row. Shuffle only after resolving its real membership.
+                        val trackId = args.getString("trackId")
+                        val start = album.startIndex(trackId, args.getInt("index", 0))
+                        if (start == null) showOnlineMessage("El álbum cambió. Vuelve a elegir la canción.")
+                        else {
+                            val shuffled = trackId == null && args.getBoolean("shuffle")
+                            target.selectContext(PlaybackSelection("album", album.id,
+                                if (shuffled) album.tracks.shuffled() else album.tracks, if (shuffled) 0 else start))
+                        }
+                    }
+                }
+            } catch (_: TimeoutCancellationException) {
+                showOnlineMessage("El reproductor sigue ocupado. Vuelve a elegir la canción.")
+            } catch (e: CancellationException) { throw e }
+            catch (e: OnlineFailure) { showOnlineMessage(e.userMessage) }
+            catch (_: Exception) { showOnlineMessage("No pudimos preparar la reproducción. Intenta nuevamente.") }
+        }
     }
 
     private fun saveCheckpoint() {
@@ -336,10 +368,10 @@ class PlaybackService : MediaSessionService() {
         player.repeatMode = checkpoint.repeatMode; player.prepare()
     }
     private fun connectOnline(access: AccessRecord) {
-        connecting?.cancel(); albumRequest?.cancel(); coordinator?.close(); coordinator = null
+        connecting?.cancel(); selectionRequest?.cancel(); coordinator?.close(); coordinator = null
         metrics = null; player.pause(); player.clearMediaItems(); installedAccess = access
         player.setWakeMode(C.WAKE_MODE_NETWORK)
-        app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true)
+        app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, connecting = true)
         connecting = serviceScope.launch {
             try {
                 val id = DeviceIdentity.load(this@PlaybackService, access)
@@ -352,10 +384,13 @@ class PlaybackService : MediaSessionService() {
                     EndTransitionGuard(this@PlaybackService), app.onlinePlayback,
                     { ref -> HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).track(access, ref) },
                     { scope, snapshot, terminal -> PlaybackSocket(access, id, BuildConfig.ALLOW_LAB_HTTP, clock, scope, snapshot, terminal, metrics = trace) },
-                    { facade.refresh() }, { albumRequest?.cancel() }, metrics = trace)
+                    { facade.refresh() }, { selectionRequest?.cancel() }, metrics = trace)
                 facade.refresh()
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { showOnlineMessage("No pudimos conectar el reproductor online.") }
+            catch (_: Exception) {
+                app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true,
+                    message = "No pudimos conectar el reproductor online.")
+            }
         }
     }
     private fun connectionUnavailable(message: String) {
@@ -368,11 +403,15 @@ class PlaybackService : MediaSessionService() {
         const val CONNECT_ONLINE = "hirmos.online.connect"
         const val LOCAL_SAMPLES = "hirmos.online.samples"
         const val SELECT_ALBUM = "hirmos.online.album"
+        const val SELECT_LIST = "hirmos.online.list"
+        const val KEEP_QUEUE = "hirmos.online.keep-queue"
+        const val SELECT_QUEUE_ITEM = "hirmos.online.queue-item"
         const val SELECT_TRACK = "hirmos.online.track"
         const val ONLINE_CONTROL = "hirmos.online.control"
         const val ONLINE_CLAIM = "hirmos.online.claim"
         const val ONLINE_REPEAT = "hirmos.online.repeat"
         const val CONFIRM_REPLACE = "hirmos.online.replace"
-        val ONLINE_COMMANDS = listOf(CONNECT_ONLINE, LOCAL_SAMPLES, SELECT_ALBUM, SELECT_TRACK, ONLINE_CONTROL, ONLINE_CLAIM, ONLINE_REPEAT, CONFIRM_REPLACE)
+        val ONLINE_COMMANDS = listOf(CONNECT_ONLINE, LOCAL_SAMPLES, SELECT_ALBUM, SELECT_TRACK, SELECT_LIST,
+            SELECT_QUEUE_ITEM, ONLINE_CONTROL, ONLINE_CLAIM, ONLINE_REPEAT, CONFIRM_REPLACE, KEEP_QUEUE)
     }
 }

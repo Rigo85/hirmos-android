@@ -1,110 +1,181 @@
 package org.hirmos.android.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.hirmos.android.network.*
 
-@Composable
-internal fun LibrarySearch(query: String, change: (String) -> Unit, enabled: Boolean, submit: (String) -> Unit) {
-    val focus = LocalFocusManager.current
-    val allowed = enabled && query.isNotBlank() && query.length <= 200
-    val search = {
-        if (allowed) {
-            focus.clearFocus()
-            submit(query.trim())
-        }
-    }
-    OutlinedTextField(value = query, onValueChange = { if (it.length <= 200) change(it) },
-        label = { Text("Artistas, álbumes o canciones", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        singleLine = true, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth(),
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { search() }),
-        trailingIcon = { TextButton(onClick = search, enabled = allowed) { Text("Buscar") } })
-}
-
-@Composable
-internal fun LibraryAlbum(row: RemoteAlbum, available: Boolean, open: () -> Unit) {
-    Surface(color = SurfaceColor, shape = MaterialTheme.shapes.medium,
-        modifier = Modifier.fillMaxWidth().clickable(enabled = available, onClick = open)) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            AlbumArtwork(Modifier.size(56.dp))
-            Column(Modifier.weight(1f)) {
-                Text(row.name, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                Text(row.artist, color = Muted, fontSize = 13.sp)
-                Text(songCount(row.songCount) + (row.year?.let { " · $it" } ?: ""), color = Muted, fontSize = 12.sp)
-            }
-        }
-    }
-}
-
 internal fun songCount(count: Int) = if (count == 1) "1 canción" else "$count canciones"
+internal fun albumCount(count: Int) = if (count == 1) "1 álbum" else "$count álbumes"
 
-internal fun LazyListScope.searchResults(results: LibraryResults, available: Boolean, canPlay: Boolean,
-    repository: OnlineRepository, play: (RemoteTrack) -> Unit) {
+internal data class CatalogPlayback(val track: String?, val playing: Boolean, val canPlay: Boolean,
+    val current: RemoteTrack?, val ownsAudio: Boolean, val hasPlayer: Boolean, val canToggle: Boolean)
+internal class CatalogControls(val play: (RemoteTrack) -> Unit, val album: (String, Boolean) -> Unit,
+    val list: (SongChoice) -> Unit, val single: (String) -> Unit, val toggle: (Boolean) -> Unit, val claim: () -> Unit)
+internal class CatalogActions(val repository: OnlineRepository, val enabled: Boolean,
+    val playback: CatalogPlayback, val controls: CatalogControls)
+
+@Composable
+internal fun CatalogTitle(label: String, name: String) {
+    Column(Modifier.padding(top = 6.dp, bottom = 8.dp)) {
+        Eyebrow(label)
+        Text(name, fontWeight = FontWeight.Bold, fontSize = 32.sp, lineHeight = 36.sp, letterSpacing = (-1).sp,
+            modifier = Modifier.padding(top = 6.dp))
+    }
+}
+
+@Composable
+internal fun SectionTitle(title: String, kicker: String? = null) {
+    Column(Modifier.padding(top = 18.dp, bottom = 2.dp)) {
+        if (kicker != null) Eyebrow(kicker)
+        Text(title, fontSize = 23.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = (-.5).sp)
+    }
+}
+
+internal fun LazyListScope.searchResults(results: LibraryResults, actions: CatalogActions, columns: Int) {
     val page = results.page
-    item {
-        Text(results.artist?.name ?: "Resultados para «${results.term}»", fontSize = 21.sp,
-            fontWeight = FontWeight.Bold, lineHeight = 27.sp)
-    }
-    if (page.empty) item {
-        Text(if (results.artist == null) "No hay resultados. Prueba con otro nombre."
-            else "Este artista no tiene canciones en la biblioteca.", color = Muted)
-    }
-    if (page.tracks.isNotEmpty()) {
-        item { Eyebrow("CANCIONES") }
-        items(page.tracks, key = { "track:${it.id}" }) { track ->
-            val album = track.albumId
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { play(track) }, enabled = canPlay) {
-                    Icon(PlayIcon, if (album != null) "Reproducir desde ${track.title}" else "Reproducir ${track.title}")
-                }
-                val link = if (album == null) Modifier else Modifier.clickable(
-                    enabled = available, onClickLabel = "Abrir en el álbum") { repository.openAlbum(album, track.id) }
-                Column(Modifier.weight(1f).then(link).heightIn(min = 52.dp).padding(start = 6.dp, end = 8.dp),
-                    verticalArrangement = Arrangement.Center) {
-                    Text(track.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (track.album.isNotBlank()) Text(track.album, color = if (album == null) Muted else Amber,
-                        fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                Text(time(track.durationMs), fontSize = 12.sp, color = Muted)
-            }
-            HorizontalDivider(color = Line, modifier = Modifier.padding(top = 10.dp))
-        }
-    }
+    item { CatalogTitle("BUSCAR", "Resultados para «${results.term}»") }
+    if (page.empty) item { Text("No hay resultados. Prueba con otro nombre.", color = Muted) }
     if (page.artists.isNotEmpty()) {
-        item { Eyebrow("ARTISTAS") }
-        items(page.artists, key = { "artist:${it.id}" }) { artist ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = available) {
-                repository.openArtist(artist)
-            }, verticalAlignment = Alignment.CenterVertically) {
-                Text(artist.name, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                Text("Ver canciones", color = Amber, fontSize = 13.sp)
-            }
-        }
+        item { SectionTitle("Artistas") }
+        artistGrid(page.artists, actions, columns)
     }
     if (page.albums.isNotEmpty()) {
-        item { Eyebrow("ÁLBUMES") }
-        items(page.albums, key = { "album:${it.id}" }) { album ->
-            LibraryAlbum(album, available) { repository.openAlbum(album.id) }
-        }
+        item { SectionTitle("Álbumes") }
+        albumGrid(page.albums, actions, columns)
+    }
+    if (page.tracks.isNotEmpty()) {
+        item { SectionTitle("Canciones") }
+        trackList(page.tracks, actions, "results")
     }
     if (page.nextCursor != null) item {
-        OutlinedButton(onClick = repository::moreResults, enabled = available) { Text("Más resultados") }
+        MoreButton("Más resultados", actions.enabled, actions.repository::moreResults)
+    }
+}
+
+@Composable
+internal fun MoreButton(label: String, enabled: Boolean, click: () -> Unit) {
+    Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+        OutlinedButton(onClick = click, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) { Text(label) }
+    }
+}
+
+internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: CatalogActions, section: String,
+    albumId: String? = null, focus: String? = null, source: Pair<Long, SongSection>? = null,
+    limit: Int = tracks.size, metrics: List<ListeningTotals>? = null) {
+    val visible = tracks.subList(0, limit.coerceAtMost(tracks.size))
+    itemsIndexed(visible, key = { i, track -> "$section:$i:${track.id}" }, contentType = { _, _ -> "track" }) { index, track ->
+        val current = actions.playback.track == track.id
+        val focused = track.id == focus
+        val playing = current && actions.playback.playing
+        val album = albumId ?: track.albumId
+        val onAlbum = albumId != null
+        val numbered = source?.second == SongSection.POPULAR || source?.second == SongSection.RECENT || metrics != null
+        val toggle = onAlbum && current && actions.playback.hasPlayer && (!focused || playing)
+        val pause = toggle && playing
+        val enabled = if (toggle) actions.playback.canToggle else actions.playback.canPlay
+        val label = when {
+            pause -> "Pausar"
+            section == "results" && album != null -> "Reproducir desde"
+            else -> "Reproducir"
+        }
+        val play = {
+            when {
+                toggle -> actions.controls.toggle(playing)
+                onAlbum -> actions.controls.play(track.copy(albumId = albumId))
+                source != null -> actions.controls.list(SongChoice(source.first, source.second, index, track.id, tracks.size))
+                section == "results" -> actions.controls.play(track)
+                else -> actions.controls.single(track.id)
+            }
+        }
+        val wideText = LocalDensity.current.fontScale >= 1.3f
+        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .background(if (focused) MaterialTheme.colorScheme.primaryContainer else Background, RoundedCornerShape(8.dp)),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (onAlbum || numbered) Text((index + 1).toString(), modifier = Modifier.widthIn(min = 18.dp).padding(end = if (numbered) 8.dp else 0.dp),
+                fontSize = 12.sp, textAlign = TextAlign.End, color = if (current) Amber else Muted)
+            if (!onAlbum && !wideText) CatalogArtwork(track.cover, track.title, Modifier.size(44.dp), pixels = 128)
+            IconButton(onClick = play, enabled = enabled) {
+                Icon(if (pause) PauseIcon else PlayIcon, "$label ${track.title}", tint = if (current) Amber else Muted)
+            }
+            val link = when {
+                onAlbum || album == null -> Modifier.clickable(enabled = enabled, onClick = play)
+                else -> Modifier.clickable(enabled = actions.enabled, onClickLabel = "Abrir en el álbum") {
+                    actions.repository.openAlbum(album, track.id)
+                }
+            }
+            Column(Modifier.weight(1f).then(link).heightIn(min = 52.dp).padding(end = 6.dp, top = 5.dp, bottom = 5.dp),
+                verticalArrangement = Arrangement.Center) {
+                Text(track.title, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    fontSize = 15.sp, lineHeight = 20.sp, color = if (current || focused) Amber else TextColor)
+                val caption = when {
+                    onAlbum -> track.artist + if (wideText) " · " + time(track.durationMs) else ""
+                    else -> listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · ")
+                }
+                Text(caption, color = Muted, fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (!onAlbum && wideText) Text(time(track.durationMs), color = Muted, fontSize = 12.sp)
+                metrics?.getOrNull(index)?.let { Text(it.summary(), color = Amber, fontSize = 12.sp, lineHeight = 17.sp) }
+                track.versionLabel?.let { Text(it, color = Amber, fontSize = 12.sp) }
+            }
+            if (!wideText) Text(time(track.durationMs), color = Muted, fontSize = 12.sp)
+        }
+        HorizontalDivider(color = Line)
+    }
+}
+
+internal fun LazyListScope.albumGrid(albums: List<RemoteAlbum>, actions: CatalogActions, columns: Int,
+    prefix: String = "albums", showFacts: Boolean = true, artistLinks: Boolean = false) {
+    grid(albums, columns, prefix) { album ->
+        Column(Modifier.fillMaxWidth().clickable(enabled = actions.enabled, onClickLabel = "Abrir álbum") {
+            actions.repository.openAlbum(album.id)
+        }.padding(bottom = 8.dp)) {
+            CatalogArtwork(album.cover, album.name, Modifier.fillMaxWidth().aspectRatio(1f))
+            Text(album.name, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.Bold, maxLines = 2,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 9.dp))
+            val artist = album.artistId
+            val link = if (artistLinks && artist != null) Modifier.clickable(enabled = actions.enabled, onClickLabel = "Abrir artista") {
+                actions.repository.openArtist(artist)
+            } else Modifier
+            Text(album.artist, color = Muted, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, modifier = link)
+            if (showFacts) Text(listOfNotNull(album.year?.toString(), songCount(album.songCount)).joinToString(" · "), color = Muted,
+                fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+internal fun LazyListScope.artistGrid(artists: List<ArtistCard>, actions: CatalogActions, columns: Int) {
+    grid(artists, columns, "artists") { artist ->
+        Column(Modifier.fillMaxWidth().clickable(enabled = actions.enabled, onClickLabel = "Abrir artista") {
+            actions.repository.openArtist(artist)
+        }.padding(bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            CatalogArtwork(artist.cover, artist.name, Modifier.fillMaxWidth(.85f).aspectRatio(1f), artist = true)
+            Text(artist.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2,
+                textAlign = TextAlign.Center, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
+            Text(albumCount(artist.albumCount), color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+        }
+    }
+}
+
+internal fun <T> LazyListScope.grid(values: List<T>, columns: Int, prefix: String, cell: @Composable (T) -> Unit) {
+    items((values.size + columns - 1) / columns, key = { "$prefix:$it" }, contentType = { prefix }) { row ->
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            repeat(columns) { i ->
+                Box(Modifier.weight(1f)) { values.getOrNull(row * columns + i)?.let { cell(it) } }
+            }
+        }
     }
 }

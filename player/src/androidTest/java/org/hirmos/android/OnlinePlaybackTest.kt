@@ -1,5 +1,8 @@
 package org.hirmos.android
 
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -24,6 +27,55 @@ import java.time.format.DateTimeFormatter
 
 @RunWith(AndroidJUnit4::class)
 class OnlinePlaybackTest {
+    @Test fun connectingAndRecoveringAreNotManualReconnectionPrompts() = trial { h ->
+        h.await { h.view.state.value.connecting }
+        assertFalse(h.view.state.value.manualReconnect)
+        h.start()
+        assertFalse(h.view.state.value.connecting)
+        onMain { h.transport.status.value = SocketStatus.DISCONNECTED }
+        h.await { h.view.state.value.connecting }
+        assertTrue(h.audio.playing)
+        assertFalse(h.view.state.value.manualReconnect)
+        onMain { h.transport.reconnect() }
+        assertFalse(h.view.state.value.connected)
+        assertEquals(1L, h.transport.accepted)
+        onMain { h.receive(wire(1, owner = DEVICE)) }
+        h.emit(wire(3, owner = DEVICE).also { it.remove("queue") })
+        assertFalse(h.view.state.value.connected)
+        assertEquals(1L, h.transport.accepted)
+        h.emit(wire(4, owner = DEVICE))
+        h.await { h.view.state.value.connected }
+        assertEquals(2L, h.transport.accepted)
+        assertFalse(h.view.state.value.manualReconnect)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+
+    @Test fun timeoutAllowsFreshForegroundConnectionWithoutClaimOrPlayback() = trial { h ->
+        h.start()
+        onMain {
+            h.transport.recoverableClose = true
+            h.terminal("No pudimos reconectar.")
+        }
+        val state = h.view.state.value
+        assertTrue(state.automaticReconnect)
+        assertFalse(state.playing || state.ownsAudio || state.connected)
+        assertFalse(h.audio.playing)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+
+    @Test fun authorizationOrProtocolFailureNeedsUserAction() = trial { h ->
+        h.start()
+        onMain { h.terminal("Acceso rechazado") }
+        assertTrue(h.view.state.value.manualReconnect)
+        assertFalse(h.view.state.value.automaticReconnect)
+        assertEquals(PlaybackMetrics.Channel.AUTH, failureCategory(JSONObject().put("message", "Authentication required")))
+        assertEquals(PlaybackMetrics.Channel.AUTH, failureCategory(Exception("Device unavailable")))
+        assertEquals(PlaybackMetrics.Channel.CONFIGURATION, failureCategory("Playback client update required"))
+        assertEquals(PlaybackMetrics.Channel.TLS, failureCategory(Exception(javax.net.ssl.SSLHandshakeException("tls"))))
+        assertNull(failureCategory(JSONObject().put("message", "Service unavailable")))
+        assertNull(failureCategory(java.net.SocketTimeoutException()))
+    }
+
     @androidx.media3.common.util.UnstableApi
     @Test fun diagnosticReadsAreBoundedToTheAuthorizedStreamAndHaveNoIdentifiers() {
         MockWebServer().use { server ->
@@ -58,6 +110,123 @@ class OnlinePlaybackTest {
                 assertTrue(rows.none { "private" in it || "http:" in it || "auth=" in it })
                 try { source.open(spec); fail("Retired stream was allowed") } catch (_: java.io.IOException) {}
                 assertEquals(1, server.requestCount)
+            } finally { source.close(); media.close() }
+        }
+    }
+
+    @androidx.media3.common.util.UnstableApi
+    @Test fun speculativeReadClosesAtThePrefixAndPromotionContinuesAtTheNextByte() =
+        checkPromotion(null)
+
+    @androidx.media3.common.util.UnstableApi
+    @Test fun promotionDuringTheFirstRangeExposesCachedBytesBeforeTheResponseEnds() =
+        checkPromotion(64 * 1024)
+
+    @androidx.media3.common.util.UnstableApi
+    @Test fun promotionAtHeadersStreamsTheEntireOpenRangeWithoutAnotherRequest() =
+        checkPromotion(0)
+
+    @androidx.media3.common.util.UnstableApi
+    private fun checkPromotion(promoteAt: Int?) {
+        MockWebServer().use { server ->
+            val n = 2 * 1024 * 1024
+            val prefix = "0123456789abcdefghijk".repeat(n / 21 + 1).take(n)
+            server.enqueue(MockResponse.Builder().code(206)
+                .addHeader("Content-Range", "bytes 0-${n - 1}/${n + 3}").body(prefix).build())
+            server.enqueue(MockResponse.Builder().code(206)
+                .addHeader("Content-Range", "bytes $n-${n + 2}/${n + 3}").body("bcd").build())
+            server.start()
+            val origin = server.url("/").toString().replace("localhost", "127.0.0.1")
+            val url = origin + "api/music/tracks/example/stream?playbackRequest=request"
+            val access = AccessRecord(origin, SessionInfo(Account("id", "private@example.test", "name", "user"),
+                Long.MAX_VALUE), "auth=private-cookie; Path=/")
+            val metrics = PlaybackMetrics { 0L }
+            val media = AuthenticatedMediaSource(androidx.test.core.app.ApplicationProvider.getApplicationContext(), true)
+            val item = androidx.media3.common.MediaItem.fromUri(url)
+            val spec = androidx.media3.datasource.DataSpec.Builder().setUri(url).build()
+            val source = media.streams.createDataSource()
+            try {
+                media.authorize(url, access, metrics.stream(), speculative = true)
+                var received = 0
+                if (promoteAt != null) {
+                    // Trigger on an exact transfer boundary without relying on thread timing.
+                    source.addTransferListener(object : TransferListener {
+                        override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+                        override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+                        override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+                            if (promoteAt == 0) media.promote(item)
+                        }
+                        override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean,
+                            bytesTransferred: Int) {
+                            val before = received
+                            received += bytesTransferred
+                            if (before < promoteAt && received >= promoteAt) media.promote(item)
+                        }
+                    })
+                }
+                assertEquals(n + 3L, source.open(spec))
+                assertEquals(1, server.requestCount)
+                if (promoteAt == null) {
+                    assertTrue(metrics.snapshot().any { "event=read n=1 offset=0 bytes=$n" in it })
+                } else {
+                    assertTrue(received in promoteAt until n)
+                    assertFalse(metrics.snapshot().any { "event=read" in it })
+                }
+                val bytes = ByteArray(n + 3)
+                val beforeRead = received
+                var read = source.read(bytes, 0, 128)
+                assertTrue(read in 1..128)
+                if (beforeRead > 0) assertEquals(beforeRead, received)
+                if (promoteAt == null) media.promote(item)
+                assertEquals(1, server.requestCount)
+                while (read < bytes.size) {
+                    val count = source.read(bytes, read, bytes.size - read)
+                    assertTrue(count > 0)
+                    read += count
+                }
+                assertEquals(-1, source.read(bytes, 0, 1))
+                assertEquals(1, metrics.snapshot().count { "event=read n=1 offset=0 bytes=$n" in it })
+                assertEquals(prefix + "bcd", bytes.decodeToString())
+                assertEquals(2, server.requestCount)
+                for (range in listOf("bytes=0-${n - 1}", "bytes=$n-")) {
+                    val request = server.takeRequest(1, java.util.concurrent.TimeUnit.SECONDS)
+                    assertEquals(range, request?.headers?.get("Range"))
+                    assertEquals("auth=private-cookie", request?.headers?.get("Cookie"))
+                }
+            } finally { source.close(); media.close() }
+        }
+    }
+
+    @androidx.media3.common.util.UnstableApi
+    @Test fun unexpectedPreloadRangeCanNeverReplaceTheBeginningOfATrack() {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse.Builder().code(206).addHeader("Content-Range", "bytes 1-3/4").body("bad").build())
+            server.enqueue(MockResponse.Builder().code(200).body("ignored").build())
+            server.enqueue(MockResponse.Builder().code(200).body("play").build())
+            server.start()
+            val origin = server.url("/").toString().replace("localhost", "127.0.0.1")
+            val url = origin + "api/music/tracks/example/stream"
+            val access = AccessRecord(origin, SessionInfo(Account("id", "private@example.test", "name", "user"),
+                Long.MAX_VALUE), "auth=private-cookie; Path=/")
+            val metrics = PlaybackMetrics { 0L }
+            val media = AuthenticatedMediaSource(androidx.test.core.app.ApplicationProvider.getApplicationContext(), true)
+            val item = androidx.media3.common.MediaItem.fromUri(url)
+            val spec = androidx.media3.datasource.DataSpec.Builder().setUri(url).build()
+            val source = media.streams.createDataSource()
+            try {
+                media.authorize(url, access, metrics.stream(), speculative = true)
+                repeat(2) {
+                    try { source.open(spec); fail("Invalid prefix was accepted") }
+                    catch (_: PreloadDataSource.InvalidPreload) {}
+                    finally { source.close() }
+                }
+                media.retire(item)
+                media.authorize(url, access, metrics.stream())
+                assertEquals(4L, source.open(spec))
+                val data = ByteArray(4)
+                assertEquals(4, source.read(data, 0, 4))
+                assertEquals("play", data.decodeToString())
+                assertEquals(3, server.requestCount)
             } finally { source.close(); media.close() }
         }
     }
@@ -119,6 +288,117 @@ class OnlinePlaybackTest {
         h.emit(wire(owner = DEVICE)); delay(100)
         assertFalse(h.audio.wantsPlayback)
         assertFalse(h.view.state.value.ownsAudio)
+        assertNull(h.view.state.value.remote)
+        assertFalse(h.view.state.value.canToggle)
+    }
+    @Test fun remotePausePlayAndNavigationNeverLoadAudioOrSendProgress() = trial { h ->
+        h.emit(wire(owner = OTHER))
+        var revision = 1
+        suspend fun act(action: String, second: Boolean, paused: Boolean = false, ms: Long? = null) {
+            val live = h.view.state.value
+            assertTrue(live.canToggle && live.canControl && !live.ownsAudio)
+            val target = requireNotNull(live.remote)
+            onMain { h.coordinator.control(action, ms, target) }
+            val req = h.next()
+            val body = JSONObject(req.command.body)
+            assertEquals("playback:control", req.command.event)
+            assertEquals(action, body.getString("action"))
+            assertEquals("user", body.getString("reason"))
+            assertEquals(target.anchor.item, body.getJSONObject("anchor").getString("currentQueueItemId"))
+            if (action == "seek") assertEquals(ms!!, body.getLong("positionMs")) else assertFalse(body.has("positionMs"))
+            val next = wire(++revision, OTHER, second)
+            if (paused) next.put("status", "paused").put("renderPhase", "paused")
+            req.ack.complete(reply(next))
+            h.await { !h.view.state.value.busy && h.view.state.value.snapshot?.revision == revision.toLong() }
+            assertEquals(!paused, h.view.state.value.wantsPlay)
+            assertEquals(OTHER, h.view.state.value.snapshot!!.owner)
+        }
+        act("pause", false, paused = true)
+        act("play", false)
+        act("seek", false, ms = 35_000L)
+        act("next", true)
+        act("previous", false, ms = 999L)
+        h.elapsed = 6000
+        delay(1100)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        assertEquals(0, h.audio.loads)
+        assertEquals(0, h.audio.starts)
+        assertFalse(h.audio.wantsPlayback)
+    }
+    @Test fun remoteProgressIsDisplayOnlyAndStopsOnPauseBufferingOrExpiry() = trial { h ->
+        fun remote(rev: Int) = wire(rev, OTHER).put("positionMs", 15_000)
+            .put("positionObservedAt", Instant.ofEpochMilli(EPOCH + 500).toString())
+        h.emit(remote(1))
+        h.elapsed = 2_000
+        h.await { h.view.state.value.positionMs == 17_000L }
+        h.emit(remote(2).put("renderPhase", "buffering"))
+        assertEquals(15_000L, h.view.state.value.positionMs)
+        h.emit(remote(3).put("status", "paused"))
+        assertEquals(15_000L, h.view.state.value.positionMs)
+        val target = requireNotNull(h.view.state.value.remote)
+        h.elapsed = 62_000
+        onMain { h.coordinator.control("play", remote = target) }
+        h.await { h.view.state.value.remote == null }
+        assertFalse(h.view.state.value.canToggle)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+    @Test fun staleRemoteTapCannotActOnAnotherTrackOrAnotherRenderer() = trial { h ->
+        h.emit(wire(1, OTHER))
+        val old = requireNotNull(h.view.state.value.remote)
+        h.emit(wire(2, OTHER, second = true))
+        onMain { h.coordinator.control("seek", 50_000, old) }
+        h.emit(wire(3, OTHER).put("leaseEpoch", 2))
+        onMain { h.coordinator.control("pause", remote = old) }
+        val latest = requireNotNull(h.view.state.value.remote)
+        h.transport.status.value = SocketStatus.DISCONNECTED
+        h.await { !h.view.state.value.connected }
+        onMain { h.coordinator.control("next", remote = latest) }
+        assertFalse(h.view.state.value.canToggle)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        assertFalse(h.audio.wantsPlayback)
+    }
+    @Test fun lateRemotePlayReplyCannotAuthorizeLocalAudio() = trial { h ->
+        h.emit(wire(1, OTHER).put("status", "paused"))
+        val target = requireNotNull(h.view.state.value.remote)
+        onMain { h.coordinator.control("play", remote = target) }
+        val play = h.next()
+        play.ack.complete(reply(wire(2, DEVICE).put("leaseEpoch", 2)))
+        h.await { h.view.state.value.snapshot?.revision == 2L && !h.view.state.value.busy }
+        assertFalse(h.view.state.value.ownsAudio || h.view.state.value.canControl || h.audio.wantsPlayback)
+        assertEquals(0, h.audio.loads)
+    }
+    @Test fun selectingMusicRemotelyCannotOpenAudioOnLateLeaseChange() = trial { h ->
+        val song = RemoteTrack("b", "B", "Artist", 180_000)
+        for (kind in 0..2) {
+            val rev = 2 * kind + 1
+            h.emit(wire(rev, OTHER).put("leaseEpoch", rev))
+            val before = requireNotNull(h.view.state.value.snapshot)
+            onMain {
+                when (kind) {
+                    0 -> h.coordinator.selectQueueItem(QueueChoice(before, ITEM_B))
+                    1 -> h.coordinator.selectTrack(song.id)
+                    else -> h.coordinator.selectContext(PlaybackSelection("artist", "artist", listOf(song), 0))
+                }
+            }
+            val request = h.next()
+            assertEquals(listOf("playback:queue-edit", "playback:select", "playback:select-context")[kind], request.command.event)
+            request.ack.complete(reply(wire(rev + 1, DEVICE, second = true).put("leaseEpoch", rev + 1)))
+            h.await { !h.view.state.value.busy && h.view.state.value.snapshot?.revision == rev + 1L }
+            assertFalse(h.view.state.value.ownsAudio)
+            assertEquals(0, h.audio.loads)
+        }
+    }
+    @Test fun remoteBrowserInteractionNeedsExplicitTransfer() = trial { h ->
+        h.emit(wire(1, OTHER).put("renderPhase", "awaiting_interaction"))
+        assertFalse(h.view.state.value.canToggle)
+        onMain { h.coordinator.control("play", remote = requireNotNull(h.view.state.value.remote)) }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        onMain { h.coordinator.claim() }
+        val req = h.next()
+        assertEquals("playback:claim", req.command.event)
+        req.ack.complete(reply(wire(2, DEVICE).put("leaseEpoch", 2)))
+        h.await { h.view.state.value.ownsAudio && h.audio.wantsPlayback }
+        assertNull(h.view.state.value.remote)
     }
     @Test fun pausedTransferKeepsPositionAndDoesNotSendPlayOrReplaceQueue() = trial { h ->
         fun paused(rev: Int, owner: String, epoch: Int) = wire(rev, owner, second = true)
@@ -420,6 +700,101 @@ class OnlinePlaybackTest {
         assertTrue(h.transport.requests.tryReceive().isFailure)
     }
 
+    @Test fun earlyManualNextUsesOnePreparedSourceOnlyAfterServerConfirmation() = trial { h ->
+        h.start()
+        onMain {
+            h.audio.bufferedToEnd = false
+            h.audio.bufferedAheadMs = NEXT_AUDIO_MS
+            h.coordinator.audioChanged()
+        }
+        h.await { h.audio.pending == "b" }
+        assertEquals(0L, h.audio.position)
+        delay(1150) // An ordinary tick far from the end must keep the preparation.
+        onMain {
+            h.coordinator.audioChanged()
+            h.coordinator.control("next")
+        }
+        val request = h.next()
+        assertEquals("playback:control", request.command.event)
+        assertEquals("a", h.audio.track)
+        assertEquals(1, h.audio.starts)
+        assertEquals(0, h.audio.hits)
+        request.ack.complete(reply(wire(3, DEVICE, true).put("attempt", 0)))
+        h.await { h.audio.track == "b" && h.audio.playing }
+        assertEquals(1, h.audio.hits)
+        assertEquals(1, h.nextLookups)
+        assertEquals(1, h.metrics.snapshot().count { "event=next" in it })
+        assertTrue(h.metrics.snapshot().none { "event=advance" in it })
+    }
+
+    @Test fun lowBufferCanFetchDetailsButNeverCompetesForAudioUntilRecovered() = trial { h ->
+        h.start()
+        onMain {
+            h.audio.bufferedToEnd = false
+            h.audio.bufferedAheadMs = NEXT_AUDIO_MS - 1
+            h.coordinator.audioChanged()
+        }
+        h.await { h.nextLookupStarted }
+        assertEquals(0, h.audio.starts)
+        onMain { h.audio.bufferedAheadMs = NEXT_AUDIO_MS }
+        h.await { h.audio.pending == "b" }
+        onMain {
+            h.audio.bufferedAheadMs = 0
+            h.audio.buffering = true
+            h.coordinator.audioChanged()
+        }
+        assertNull(h.audio.pending)
+        onMain {
+            h.audio.buffering = false
+            h.audio.bufferedAheadMs = NEXT_AUDIO_MS * 2
+            h.coordinator.audioChanged()
+        }
+        assertEquals(1, h.audio.starts)
+        assertEquals(1, h.nextLookups)
+        assertEquals("a", h.audio.track)
+    }
+
+    @Test fun nextWhileLookingUpDetailsSharesTheRequestWithoutStartingAnotherPlayer() = trial { h ->
+        h.start()
+        onMain {
+            h.holdNext = true
+            h.coordinator.audioChanged()
+        }
+        h.await { h.nextLookupStarted }
+        onMain { h.coordinator.control("next") }
+        h.next().ack.complete(reply(wire(3, DEVICE, true).put("attempt", 0)))
+        h.await { h.coordinator.snapshot?.revision == 3L && h.audio.track == null }
+        h.lookup.complete(RemoteTrack("b", "B", "Artist", 180_000))
+        h.await { h.audio.track == "b" && h.audio.playing }
+        assertEquals(1, h.nextLookups)
+        assertEquals(0, h.audio.starts)
+        assertEquals(2, h.audio.loads)
+    }
+
+    @Test fun interruptedConnectionClearsAudioUntilTheFreshQueueArrives() = trial { h ->
+        h.start()
+        onMain { h.coordinator.audioChanged() }
+        h.await { h.audio.pending == "b" }
+        onMain { h.transport.status.value = SocketStatus.DISCONNECTED }
+        h.await { h.audio.pending == null }
+        onMain { h.transport.reconnect(); h.coordinator.audioChanged() }
+        assertEquals(1, h.audio.starts)
+        h.emit(wire(3, DEVICE).put("queueRevision", 2))
+        h.await { h.audio.pending == "b" }
+        assertEquals(2, h.audio.starts)
+        assertTrue(h.audio.playing)
+    }
+
+    @Test fun manualNextCannotAdoptADifferentAttemptOrOffset() = trial { h ->
+        h.start()
+        onMain { h.coordinator.audioChanged() }
+        h.await { h.audio.pending == "b" }
+        h.emit(wire(3, DEVICE, true).put("positionMs", 9000))
+        h.await { h.audio.track == "b" }
+        assertEquals(0, h.audio.hits)
+        assertEquals(9000L, h.audio.position)
+    }
+
     @Test fun warmupNeverPlaysOrAdvancesBeforeConfirmation() = trial { h ->
         h.start()
         onMain { h.audio.position = 166_000 }
@@ -512,6 +887,23 @@ class OnlinePlaybackTest {
         assertEquals(0, h.audio.starts)
         assertNull(h.audio.track)
     }
+    @Test fun progressDuringOutageWaitsForQueueAndDoesNotLeaveAnError() = trial { h ->
+        h.start()
+        onMain {
+            h.transport.status.value = SocketStatus.DISCONNECTED
+            h.elapsed = 5_100
+            h.audio.position = 5_100
+        }
+        h.await { h.view.state.value.positionMs == 5_100L }
+        assertNull(h.view.state.value.message)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        onMain { h.transport.reconnect() }
+        h.emit(wire(3, DEVICE))
+        val report = h.next()
+        assertEquals("playback:update", report.command.event)
+        assertNull(h.view.state.value.message)
+        report.ack.complete(reply(wire(4, DEVICE)))
+    }
     @Test fun progressDoesNotDimControlsOrDropRepeat() = trial { h ->
         h.start()
         onMain { h.elapsed = 5100 }
@@ -527,6 +919,98 @@ class OnlinePlaybackTest {
         h.await { !h.view.state.value.busy }
     }
 
+    @Test fun artistAndGenreSelectionsKeepTheirOwnOrderedIdsAndRefuseAnOldPage() {
+        val a = RemoteTrack("a", "A", "Artist", 1000, "First", "one")
+        val b = RemoteTrack("b", "B", "Artist", 1000, "Second", "two")
+        val info = ArtistDetail(ArtistCard("preferred", "Artist", 2), 2, emptyList(), listOf(b, a),
+            emptyList(), emptyList(), null, null, emptyList())
+        val artist = Detail.Artist(4, info, SongPage(listOf(a, b), null))
+        val style = Detail.Style(8, GenreDetail("Rock", emptyList(), listOf(a, b)))
+        val popular = SongChoice(4, SongSection.POPULAR, 1, "a", 2)
+        val library = SongChoice(4, SongSection.ARTIST, 0, "a", 2)
+        assertEquals(PlaybackSelection("artist", "preferred", listOf(b, a), 1), popular.resolve(artist))
+        assertEquals(PlaybackSelection("artist", "preferred", listOf(a, b), 0), library.resolve(artist))
+        assertEquals(PlaybackSelection("genre", "Rock", listOf(a, b), 1),
+            SongChoice(8, SongSection.GENRE, 1, "b", 2).resolve(style))
+        assertNull(popular.resolve(artist.copy(key = 5)))
+        assertNull(popular.copy(id = "b").resolve(artist))
+        assertNull(library.copy(count = 3).resolve(artist))
+        assertNull(popular.resolve(style))
+        assertNull(library.resolve(null))
+    }
+
+    @Test fun replacingAnEditedQueueRequiresConsentAndRetainsTheExactSelectedOrder() = trial { h ->
+        h.start()
+        val rows = listOf(RemoteTrack("b", "B", "Artist", 180_000), RemoteTrack("a", "A", "Artist", 180_000))
+        val context = PlaybackSelection("artist", "artist-id", rows, 1)
+        fun conflict() = reply(wire(3, DEVICE), "conflict").put("error", JSONObject().put("code", "QUEUE_REPLACE_CONFIRMATION"))
+        onMain { h.coordinator.selectContext(context) }
+        val first = h.next()
+        assertEquals("playback:select-context", first.command.event)
+        assertFalse(JSONObject(first.command.body).has("replaceQueueRevision"))
+        first.ack.complete(conflict())
+        h.await { h.view.state.value.replaceQueueRevision == 1L && !h.view.state.value.busy }
+        onMain { h.coordinator.keepQueue(); h.coordinator.confirmReplace() }
+        assertNull(h.view.state.value.replaceQueueRevision)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        onMain { h.coordinator.selectContext(context) }
+        h.next().ack.complete(conflict())
+        h.await { h.view.state.value.replaceQueueRevision == 1L && !h.view.state.value.busy }
+        onMain { h.coordinator.confirmReplace() }
+        val confirmed = h.next()
+        val command = JSONObject(confirmed.command.body)
+        assertEquals("artist", command.getString("contextType"))
+        assertEquals("artist-id", command.getString("contextRef"))
+        assertEquals(1L, command.getLong("replaceQueueRevision"))
+        assertEquals(1, command.getInt("selectedIndex"))
+        assertEquals(listOf("b", "a"), (0..1).map { command.getJSONArray("trackRefs").getString(it) })
+        confirmed.ack.complete(reply(wire(4, DEVICE)))
+        h.await { h.view.state.value.replaceQueueRevision == null && !h.view.state.value.busy }
+    }
+
+    @Test fun nativeQueueSelectionMatchesThePublicContract() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context
+        val fixture = JSONObject(context.assets.open("online-contract.json").bufferedReader().use { it.readText() })
+        val snapshot = requireNotNull(SnapshotReducer().accept(fixture.getJSONObject("playback")))
+        val withRepeat = snapshot.copy(queue = snapshot.queue.take(1) + QueueEntry(ITEM_B, snapshot.track!!))
+        val actual = JSONObject(PlaybackCommand.selectItem(withRepeat, QueueChoice(withRepeat, ITEM_B)).body)
+        val expected = fixture.getJSONObject("selectItem")
+        assertEquals(expected.keys().asSequence().toSet(), actual.keys().asSequence().toSet())
+        for (name in expected.keys()) if (name != "commandId") assertEquals(expected[name].toString(), actual[name].toString())
+    }
+
+    @Test fun queueChoiceAddressesTheOccurrenceAndRejectsStaleViews() = trial { h ->
+        h.start()
+        val before = requireNotNull(h.view.state.value.snapshot)
+        val repeated = before.copy(queue = listOf(QueueEntry(ITEM_A, "a"), QueueEntry(ITEM_B, "a")))
+        val choice = QueueChoice(repeated, ITEM_B)
+        assertTrue(choice.matches(repeated))
+        assertFalse(choice.matches(repeated.copy(queueRevision = 2)))
+        assertFalse(choice.matches(repeated.copy(session = OTHER)))
+        assertFalse(choice.matches(repeated.copy(status = "paused")))
+        assertFalse(choice.matches(repeated.copy(anchor = repeated.anchor.copy(epoch = 2))))
+        assertFalse(choice.matches(repeated.copy(anchor = repeated.anchor.copy(attempt = 2))))
+        assertFalse(choice.matches(repeated.copy(queue = repeated.queue.take(1))))
+        assertFalse(QueueChoice(repeated, ITEM_A).matches(repeated))
+        val body = JSONObject(PlaybackCommand.selectItem(repeated, choice).body)
+        assertEquals(ITEM_B, body.getJSONObject("operation").getString("itemId"))
+        assertFalse(body.has("trackRefs"))
+        onMain { h.coordinator.selectQueueItem(QueueChoice(before.copy(queueRevision = 4), ITEM_B)) }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        onMain { h.coordinator.selectQueueItem(QueueChoice(before, ITEM_B)) }
+        val request = h.next()
+        assertEquals("playback:queue-edit", request.command.event)
+        val sent = JSONObject(request.command.body)
+        assertEquals(ITEM_A, sent.getString("currentQueueItemId"))
+        assertEquals(before.queueRevision, sent.getLong("expectedQueueRevision"))
+        assertEquals("select", sent.getJSONObject("operation").getString("action"))
+        assertEquals(ITEM_B, sent.getJSONObject("operation").getString("itemId"))
+        request.ack.complete(reply(wire(3, DEVICE, second = true)))
+        h.await { h.audio.track == "b" && h.audio.playing && !h.view.state.value.busy }
+        onMain { h.coordinator.selectQueueItem(QueueChoice(before, ITEM_B)) }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+
     private fun trial(holdLookup: Boolean = false, action: suspend (Harness) -> Unit) = runBlocking {
         val harness = onMain { Harness(holdLookup) }
         try { withTimeout(12_000) { action(harness) } } finally { onMain { harness.coordinator.close() } }
@@ -539,15 +1023,17 @@ class OnlinePlaybackTest {
         val lookup = CompletableDeferred<RemoteTrack>()
         var lookupStarted = false
         var holdNext = false
-        var nextLookupStarted = false
+        var nextLookups = 0
+        val nextLookupStarted get() = nextLookups > 0
         lateinit var receive: (JSONObject) -> Unit
+        lateinit var terminal: (String) -> Unit
         val coordinator = OnlineCoordinator(DEVICE, LeaseClock { elapsed }.apply { observe(DATE, 0) }, audio, guard, view,
             { ref ->
                 lookupStarted = true
-                if (ref == "b") nextLookupStarted = true
+                if (ref == "b") nextLookups++
                 if (holdLookup || (holdNext && ref == "b")) lookup.await() else RemoteTrack(ref, ref.uppercase(), "Artist", 180_000)
             },
-            { _, snapshot, _ -> receive = snapshot; transport }, metrics = metrics)
+            { _, snapshot, error -> receive = snapshot; terminal = error; transport }, metrics = metrics)
         suspend fun emit(value: JSONObject) { onMain { receive(value) }; await { view.state.value.snapshot?.revision == value.getLong("revision") } }
         suspend fun next() = withTimeout(3000) { transport.requests.receive() }
         suspend fun await(condition: () -> Boolean) { withTimeout(4000) { while (!onMain(condition)) delay(20) } }
@@ -570,6 +1056,7 @@ class OnlinePlaybackTest {
     private class Request(val command: PlaybackCommand, val ack: CompletableDeferred<JSONObject?>)
     private class Transport : PlaybackTransport {
         var failClose = false
+        override var recoverableClose = false
         override var connectionId = 1L
         fun reconnect() { connectionId++; status.value = SocketStatus.CONNECTED }
         override val status = MutableStateFlow(SocketStatus.CONNECTED)
@@ -578,6 +1065,8 @@ class OnlinePlaybackTest {
             val ack = CompletableDeferred<JSONObject?>(); requests.send(Request(command, ack)); return ack.await()
         }
         var syncs = 0
+        var accepted = 0L
+        override fun queueAccepted(connection: Long) { accepted = connection }
         override fun sync() { syncs++ }
         override fun close() {
             status.value = SocketStatus.CLOSED
@@ -586,14 +1075,14 @@ class OnlinePlaybackTest {
     }
     private class Audio(private val metrics: PlaybackMetrics) : OnlineAudio {
         override var position = 0L
-        override val playing get() = wantsPlayback && !end
+        override val playing get() = wantsPlayback && !end && !buffering
         override var wantsPlayback = false
-        override val buffering = false
+        override var buffering = false
         var end = false
         override val ended get() = end
         override val suppressed = false
         var track: String? = null
-        override val duration = 180_000L
+        override var bufferedAheadMs = 0L
         override var bufferedToEnd = true
         var pending: String? = null
         var failPrediction = false

@@ -3,7 +3,9 @@ package org.hirmos.android.online
 import android.util.Log
 import io.socket.client.AckWithTimeout
 import io.socket.client.IO
+import io.socket.client.Manager
 import io.socket.client.Socket
+import io.socket.engineio.client.EngineIOException
 import io.socket.thread.EventThread
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +23,7 @@ import org.hirmos.android.network.ServerAddress
 import org.json.JSONObject
 import java.net.URI
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 enum class SocketStatus { CONNECTING, CONNECTED, DISCONNECTED, CLOSED }
 
@@ -60,9 +63,13 @@ internal class PlaybackWebSockets(
 
 interface PlaybackTransport {
     val status: kotlinx.coroutines.flow.StateFlow<SocketStatus>
+    /** Only a transient failure may start a new connection on foreground return. */
+    val recoverableClose: Boolean get() = false
     /** Changes on every successful handshake, even if StateFlow conflates a brief outage. */
     val connectionId: Long
     fun sync()
+    /** Stop the watchdog only after the reducer accepts a complete queue for this handshake. */
+    fun queueAccepted(connection: Long)
     suspend fun deliver(command: PlaybackCommand): JSONObject?
     fun close()
 }
@@ -72,12 +79,14 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
     private val scope: CoroutineScope, private val snapshot: (JSONObject) -> Unit,
     private val terminal: (String) -> Unit,
     private val ackTimeoutMs: Long = 4000,
-    metrics: PlaybackMetrics? = null,
+    private val metrics: PlaybackMetrics? = null,
 ) : PlaybackTransport {
     private val timing = metrics?.control
     private val mutable = MutableStateFlow(SocketStatus.CONNECTING)
     override val status = mutable.asStateFlow()
     override var connectionId = 0L
+        private set
+    override var recoverableClose = false
         private set
     @Volatile private var closed = false
     private var budget: Job? = null
@@ -108,12 +117,25 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
             .setAuth(auth).build().apply { callFactory = client; webSocketFactory = PlaybackWebSockets(client, timing) }
         socket = IO.socket(URI.create(server.origin), options)
         socket.on(Socket.EVENT_CONNECT) { scope.launch {
-            if (!closed) { budget?.cancel(); connectionId++; mutable.value = SocketStatus.CONNECTED; sync(); log("connected") }
+            if (!closed) {
+                connectionId++
+                mutable.value = SocketStatus.CONNECTED
+                // A transport handshake alone does not restore the player's queue.
+                startBudget()
+                sync()
+                log("connected")
+            }
         } }
         socket.on(Socket.EVENT_DISCONNECT) { args -> scope.launch {
             if (!closed) {
                 mutable.value = SocketStatus.DISCONNECTED
                 val reason = args.firstOrNull()?.toString()
+                metrics?.channel(when (reason) {
+                    "ping timeout" -> PlaybackMetrics.Channel.HEARTBEAT
+                    "io server disconnect" -> PlaybackMetrics.Channel.SERVER
+                    "transport error", "transport close" -> PlaybackMetrics.Channel.TRANSPORT
+                    else -> PlaybackMetrics.Channel.OTHER
+                })
                 log("disconnected")
                 if (reason == "io server disconnect") fail("El servidor cerró el acceso de reproducción.") else startBudget()
             }
@@ -121,16 +143,35 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
         socket.on(Socket.EVENT_CONNECT_ERROR) { args -> scope.launch {
             if (!closed) {
                 mutable.value = SocketStatus.DISCONNECTED; log("connect_error")
-                val message = (args.firstOrNull() as? Exception)?.message.orEmpty()
-                if (message.contains("Authentication") || message.contains("update required") || message.contains("Device unavailable"))
-                    fail("No pudimos autorizar este dispositivo. Comprueba o renueva el acceso.")
-                else startBudget()
+                when (val category = failureCategory(args.firstOrNull())) {
+                    null -> startBudget()
+                    else -> {
+                        metrics?.channel(category)
+                        fail(when (category) {
+                            PlaybackMetrics.Channel.AUTH -> "No pudimos autorizar este dispositivo. Comprueba o renueva el acceso."
+                            PlaybackMetrics.Channel.TLS -> "No pudimos verificar la conexión segura con el servidor."
+                            else -> "El servidor rechazó la conexión. Comprueba el servidor y la versión de Hirmos."
+                        })
+                    }
+                }
+            }
+        } }
+        socket.io().on(Manager.EVENT_RECONNECT_ATTEMPT) { scope.launch {
+            if (!closed) metrics?.channel(PlaybackMetrics.Channel.RETRY)
+        } }
+        socket.io().on(Manager.EVENT_RECONNECT_FAILED) { scope.launch {
+            if (!closed && status.value != SocketStatus.CONNECTED) {
+                metrics?.channel(PlaybackMetrics.Channel.EXHAUSTED)
+                // Preserve buffered playback and the original time budget during short outages.
+                startBudget()
             }
         } }
         for (name in listOf("playback:snapshot", "playback:state")) socket.on(name) { args ->
             val value = args.firstOrNull() as? JSONObject
             if (value != null && name == "playback:snapshot") timing?.decoded(value, ack = false)
-            scope.launch { if (!closed) { if (value != null) snapshot(value) else fail("El servidor envió un estado incompatible.") } }
+            scope.launch { if (!closed) {
+                if (value != null) snapshot(value) else fail("El servidor envió un estado incompatible.")
+            } }
         }
         socket.on("playback:error") { args -> scope.launch {
             if (!closed) {
@@ -151,9 +192,22 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
         } }
         startBudget(); socket.connect()
     }
+    override fun queueAccepted(connection: Long) {
+        if (!closed && connection == connectionId && status.value == SocketStatus.CONNECTED) budget?.cancel()
+    }
     private fun startBudget() {
         if (budget?.isActive == true) return
-        budget = scope.launch { delay(30_000); if (status.value != SocketStatus.CONNECTED) fail("No pudimos reconectar. Conservamos tu cola en el servidor.") }
+        budget = scope.launch {
+            delay(30_000)
+            if (!closed) {
+                metrics?.channel(PlaybackMetrics.Channel.TIMEOUT)
+                exhausted()
+            }
+        }
+    }
+    private fun exhausted() {
+        recoverableClose = true
+        fail("No pudimos reconectar. Conservamos tu cola en el servidor.")
     }
     private fun fail(message: String) { close(); terminal(message) }
     override fun sync() {
@@ -189,10 +243,33 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
     override fun close() {
         if (closed) return
         closed = true; budget?.cancel(); mutable.value = SocketStatus.CLOSED
+        socket.io().off(Manager.EVENT_RECONNECT_ATTEMPT)
+        socket.io().off(Manager.EVENT_RECONNECT_FAILED)
         socket.off(); socket.disconnect()
         client.retireConnections()
     }
     private fun log(outcome: String) { Log.i("HirmosSocket", "provider=hirmos outcome=$outcome") }
+}
+
+/** Socket.IO can deliver a middleware refusal as JSON, not only as an exception. */
+internal fun failureCategory(error: Any?): PlaybackMetrics.Channel? {
+    val message = when (error) {
+        is JSONObject -> error.optString("message")
+        is Throwable -> error.message.orEmpty()
+        is String -> error
+        else -> ""
+    }
+    val causes = generateSequence(error as? Throwable) { it.cause }.take(8).toList()
+    val code = causes.filterIsInstance<EngineIOException>().firstNotNullOfOrNull { it.code?.toString()?.toIntOrNull() }
+    return when {
+        causes.any { it is SSLException } -> PlaybackMetrics.Channel.TLS
+        code == 401 || code == 403 || message.contains("Authentication required") || message.contains("Device unavailable") ->
+            PlaybackMetrics.Channel.AUTH
+        message.contains("update required") || (code != null && code in 400..499 && code !in setOf(408, 425, 429)) ->
+            PlaybackMetrics.Channel.CONFIGURATION
+        error is JSONObject && message != "Service unavailable" -> PlaybackMetrics.Channel.CONFIGURATION
+        else -> null
+    }
 }
 
 /** A TLS close may write to the network. Never do it on Media3's application thread. */

@@ -19,6 +19,18 @@ interface OnlineGateway {
     suspend fun login(server: ServerAddress, email: String, password: String, previous: AccessRecord?): AccessRecord
     suspend fun session(access: AccessRecord): SessionInfo
     suspend fun logout(access: AccessRecord)
+    suspend fun lyrics(access: AccessRecord, track: String): Lyrics
+    suspend fun lookup(access: AccessRecord, ids: List<String>): TrackLookup
+    suspend fun artwork(access: AccessRecord, key: ArtworkKey, tag: String?): ArtworkReply
+    suspend fun home(access: AccessRecord): LibraryHome
+    suspend fun recent(access: AccessRecord, cursor: String?): SongPage
+    suspend fun habits(access: AccessRecord, query: HabitQuery, cursor: String?): Habits
+    suspend fun stats(access: AccessRecord): LibraryStats?
+    suspend fun artist(access: AccessRecord, id: String): ArtistDetail
+    suspend fun artists(access: AccessRecord, cursor: String?, withAlbums: Boolean): ArtistPage
+    suspend fun songs(access: AccessRecord, cursor: String?): SongPage
+    suspend fun genres(access: AccessRecord): List<Genre>
+    suspend fun genre(access: AccessRecord, name: String): GenreDetail
     suspend fun albums(access: AccessRecord, cursor: String?): AlbumPage
     suspend fun album(access: AccessRecord, id: String): RemoteAlbum
     suspend fun track(access: AccessRecord, id: String): RemoteTrack
@@ -58,6 +70,55 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
         request(address(access), "logout", "POST", listOf("api", "auth", "logout"), access,
             JSONObject().put("expectedUserId", access.session.account.id))
     }
+    override suspend fun lyrics(access: AccessRecord, track: String) = parse {
+        require(track.length in 1..2048)
+        Lyrics.parse(JSONObject(request(address(access), "lyrics", "GET",
+            listOf("api", "music", "tracks", track, "lyrics"), access).text))
+    }
+    override suspend fun lookup(access: AccessRecord, ids: List<String>) = parse {
+        require(ids.size in 1..50 && ids.all { it.length in 1..2048 })
+        val body = JSONObject().put("references", org.json.JSONArray(ids))
+        TrackLookup.parse(JSONObject(request(address(access), "queue_metadata", "POST",
+            listOf("api", "music", "tracks", "resolve"), access, body).text), ids)
+    }
+    override suspend fun artwork(access: AccessRecord, key: ArtworkKey, tag: String?): ArtworkReply = parse {
+        requireNotNull(request(address(access), "artwork", "GET", key.ref.path, access,
+            query = if (key.ref.portrait) emptyMap() else mapOf("size" to key.size.toString()),
+            imageSize = key.size, tag = tag).image)
+    }
+    private suspend fun library(access: AccessRecord, resource: String, id: String? = null,
+        query: Map<String, String> = emptyMap()): JSONObject {
+        val path = listOfNotNull("api", "library", resource, id)
+        return JSONObject(request(address(access), resource, "GET", path, access, query = query).text)
+    }
+    private fun page(cursor: String?) = buildMap {
+        put("limit", "40")
+        if (cursor != null) put("cursor", cursor)
+    }
+    override suspend fun home(access: AccessRecord) = parse { OnlineJson.home(library(access, "home")) }
+    override suspend fun recent(access: AccessRecord, cursor: String?) = parse {
+        OnlineJson.songs(library(access, "activity", "recent", page(cursor) + ("limit" to "30")))
+    }
+    override suspend fun habits(access: AccessRecord, query: HabitQuery, cursor: String?) = parse {
+        val params = page(cursor) + mapOf("kind" to query.kind.wire, "period" to query.period.wire, "limit" to "30")
+        OnlineJson.habits(library(access, "habits", query = params), query)
+    }
+    override suspend fun stats(access: AccessRecord) = parse { OnlineJson.stats(library(access, "stats")) }
+    override suspend fun artist(access: AccessRecord, id: String) = parse {
+        // An old reference can legitimately resolve to the preferred variant of an artist group.
+        OnlineJson.artistDetail(library(access, "artists", id))
+    }
+    override suspend fun artists(access: AccessRecord, cursor: String?, withAlbums: Boolean) = parse {
+        val query = if (withAlbums) page(cursor) + ("withAlbums" to "true") else page(cursor)
+        OnlineJson.artists(library(access, "artists", query = query))
+    }
+    override suspend fun songs(access: AccessRecord, cursor: String?) = parse {
+        OnlineJson.songs(library(access, "tracks", query = page(cursor)))
+    }
+    override suspend fun genres(access: AccessRecord) = parse { OnlineJson.genres(library(access, "genres")) }
+    override suspend fun genre(access: AccessRecord, name: String) = parse {
+        OnlineJson.genre(library(access, "genres", name, mapOf("limit" to "100"))).also { require(it.name == name) }
+    }
     override suspend fun albums(access: AccessRecord, cursor: String?): AlbumPage = parse {
         OnlineJson.albums(JSONObject(request(address(access), "albums", "GET", listOf("api", "library", "albums"), access,
             query = buildMap { put("limit", "40"); put("sort", "alphabeticalByName"); if (cursor != null) put("cursor", cursor) }).text))
@@ -81,12 +142,30 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
         OnlineJson.track(json).also { require(it.id == id) }
     }
     private fun address(access: AccessRecord) = ServerAddress.parse(access.server, allowLabHttp)
-    private data class Result(val text: String, val cookies: List<Cookie>)
+    private data class Result(val text: String = "", val cookies: List<Cookie> = emptyList(), val image: ArtworkReply? = null)
+
+    private fun image(response: Response, accountId: String, size: Int): Result {
+        if (response.header("x-hirmos-account-id") != accountId)
+            throw OnlineFailure(OnlineFailure.Kind.ACCOUNT_CHANGED)
+        if (response.code == 304) return Result(image = ArtworkReply.Unchanged)
+        if (response.code == 404) return Result(image = ArtworkReply.Absent)
+        val mime = response.body.contentType()
+        if (response.code != 200 || mime?.type != "image" ||
+            mime.subtype !in setOf("jpeg", "png", "webp", "avif", "gif") ||
+            response.body.contentLength() > ArtworkReply.MAX_BYTES) throw OnlineFailure(OnlineFailure.Kind.RESPONSE)
+        val source = response.body.source()
+        if (source.request(ArtworkReply.MAX_BYTES + 1)) throw OnlineFailure(OnlineFailure.Kind.RESPONSE)
+        val tag = response.header("etag")?.takeIf { it.length in 1..512 && it.all { c -> c.code in 32..126 } }
+        return Result(image = ArtworkReply.decode(source.readByteArray(), size, tag))
+    }
 
     private suspend fun request(server: ServerAddress, operation: String, method: String, path: List<String>,
-        access: AccessRecord? = null, body: JSONObject? = null, query: Map<String, String> = emptyMap()): Result {
+        access: AccessRecord? = null, body: JSONObject? = null, query: Map<String, String> = emptyMap(),
+        imageSize: Int? = null, tag: String? = null): Result {
         val url = server.path(*path.toTypedArray()).newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
-        val builder = Request.Builder().url(url).header("Accept", "application/json").header("User-Agent", "Hirmos-Android-Lab")
+        val accept = if (imageSize != null) "image/webp,image/jpeg,image/png,image/avif,image/gif" else "application/json"
+        val builder = Request.Builder().url(url).header("Accept", accept).header("User-Agent", "Hirmos-Android-Lab")
+        if (tag != null) builder.header("If-None-Match", tag)
         if (access != null) {
             require(access.server == server.origin)
             val cookie = access.cookie?.let { Cookie.parse(server.url, it) }
@@ -104,6 +183,9 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
                     try {
                         client.newCall(request).await().use { response ->
                             outcome = response.code.toString()
+                            if (imageSize != null && (response.isSuccessful || response.code == 304 || response.code == 404)) {
+                                return@withTimeout image(response, requireNotNull(access).session.account.id, imageSize)
+                            }
                             if (response.isSuccessful) {
                                 if (response.code == 204) return@withTimeout Result("", emptyList())
                                 if (response.body.contentType()?.subtype?.contains("json") != true)

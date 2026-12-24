@@ -31,10 +31,13 @@ import java.util.concurrent.ConcurrentHashMap
 class AuthenticatedMediaSource(context: Context, private val allowLabHttp: Boolean) {
     // Only the current and predicted requests are allowed. A delayed loader must never
     // inherit the cookie of a new account on the same server.
-    private class Active(val access: AccessRecord, val stream: PlaybackMetrics.Stream)
+    private class Active(val access: AccessRecord, val stream: PlaybackMetrics.Stream, @Volatile var speculative: Boolean)
     private val requests = ConcurrentHashMap<String, Active>()
-    internal fun authorize(url: String, access: AccessRecord, stream: PlaybackMetrics.Stream) {
-        requests[url] = Active(access, stream)
+    internal fun authorize(url: String, access: AccessRecord, stream: PlaybackMetrics.Stream, speculative: Boolean = false) {
+        requests[url] = Active(access, stream, speculative)
+    }
+    internal fun promote(item: MediaItem) {
+        item.localConfiguration?.uri?.let { requests[it.toString()]?.speculative = false }
     }
     internal fun stream(item: MediaItem) = item.localConfiguration?.uri?.let { requests[it.toString()]?.stream }
     fun retire(item: MediaItem) { item.localConfiguration?.uri?.let { requests.remove(it.toString()) } }
@@ -98,10 +101,15 @@ class AuthenticatedMediaSource(context: Context, private val allowLabHttp: Boole
         }
     }
     private val http = OkHttpDataSource.Factory(client)
-    internal val streams = DataSource.Factory { http.createDataSource().apply { addTransferListener(Reads()) } }
+    internal val streams = DataSource.Factory {
+        PreloadDataSource(http.createDataSource().apply { addTransferListener(Reads()) }) { uri ->
+            requests[uri.toString()]?.speculative == true
+        }
+    }
     val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, streams))
         .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy(2) {
             override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                if (info.exception is PreloadDataSource.InvalidPreload) return C.TIME_UNSET
                 val code = (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                 if (code != null && !HirmosHttp.recoverable(code)) return C.TIME_UNSET
                 val requested = (info.exception as? HttpDataSource.InvalidResponseCodeException)?.headerFields
@@ -137,27 +145,27 @@ class ExoOnlineAudio(private val player: ExoPlayer, private val access: AccessRe
         }
     }
     init { manager.addListener(listener) }
-    override val duration get() = player.duration
-    override val bufferedToEnd get() = duration > 0 && player.bufferedPosition >= duration - 250
+    override val bufferedAheadMs get() = (player.bufferedPosition - position).coerceAtLeast(0L)
+    override val bufferedToEnd get() = player.duration > 0 && player.bufferedPosition >= player.duration - 250
     override val position get() = player.currentPosition.coerceAtLeast(0)
     override val playing get() = player.isPlaying
     override val wantsPlayback get() = player.playWhenReady
     override val buffering get() = player.playbackState == Player.STATE_BUFFERING
     override val ended get() = player.playbackState == Player.STATE_ENDED
     override val suppressed get() = player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
-    private fun item(track: RemoteTrack, attempt: Int): MediaItem {
+    private fun item(track: RemoteTrack, attempt: Int, speculative: Boolean = false): MediaItem {
         val url = ServerAddress.parse(access.server, allowLabHttp).path("api", "music", "tracks", track.id, "stream")
             .newBuilder().addQueryParameter("attempt", attempt.toString())
             .addQueryParameter("playbackRequest", UUID.randomUUID().toString()).build()
         val item = MediaItem.Builder().setMediaId(track.id).setUri(url.toString())
             .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist)
                 .setAlbumTitle(track.album).setIsPlayable(true).setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC).build()).build()
-        source.authorize(url.toString(), access, metrics.stream())
+        source.authorize(url.toString(), access, metrics.stream(), speculative)
         return item
     }
     override fun preload(track: RemoteTrack) {
         cancelPreload()
-        val next = item(track, 0)
+        val next = item(track, 0, speculative = true)
         pending = next
         handler.postDelayed(timeout, 10_000)
         manager.add(next, 0)
@@ -182,6 +190,7 @@ class ExoOnlineAudio(private val player: ExoPlayer, private val access: AccessRe
             handler.removeCallbacks(timeout)
             current = next
             pending = null
+            source.promote(next)
             player.setMediaSource(prepared, position)
             Log.d("HirmosOnline", "preload=reused")
         } else {

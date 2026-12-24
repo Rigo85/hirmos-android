@@ -9,18 +9,55 @@ seek, repetición, gestión de foco/auriculares y un checkpoint local en Room.
 Cerrar una pantalla no detiene audio en curso. Recuperar un proceso vuelve al
 último punto guardado **en pausa**: no persiste una orden de reproducción automática.
 
-Abre **Más opciones → Conectar a Hirmos** para iniciar sesión. En **Tu biblioteca**
-puedes buscar canciones, álbumes o artistas. Toca el título de una canción para
-verla en su álbum o pulsa ▶ en el resultado para reproducir desde esa pista
-y continuar con las siguientes. Si la canción carece de álbum se selecciona
-individualmente. La búsqueda consulta el catálogo del servidor.
+Abre **Más opciones → Conectar a Hirmos** para iniciar sesión. La aplicación
+abre **Inicio** con la canción actual, tu actividad, tus artistas de los
+últimos 30 días y los discos de tu cuenta. **Ver todos** abre las escuchas
+recientes. En **Ver hábitos** puedes elegir el período y agrupar la actividad
+por artista, álbum o canción. **Biblioteca** permite recorrer
+álbumes, artistas, canciones y géneros. Puedes filtrar los artistas con discos.
+Las fichas de artista incluyen Populares, biografía, canciones acreditadas,
+discografía y artistas relacionados cuando el servidor los proporciona.
 
-Si la música está en otro dispositivo, la barra inferior muestra la pista y
-quién tiene el control. En pausa, **Tomar control aquí** conserva la posición.
-Pulsa ▶ cuando quieras seguir escuchando. Durante la reproducción,
-**Reproducir aquí** transfiere el audio en un toque. Tras recuperar el proceso
-se requiere una acción explícita. Si se pierde la conexión, **Reconectar**
-recupera la cola del servidor sin iniciar audio por su cuenta.
+- **Buscar** consulta el catálogo del servidor. Toca un título para abrir su
+  álbum o pulsa ▶ en el resultado para seguir desde esa pista. Las canciones
+  sin álbum se seleccionan individualmente.
+- Pulsa ▶ en **Populares**, en las canciones de un artista o en un género
+  para reproducir las pistas cargadas en el orden de esa lista. En un
+  álbum puedes reproducir en orden o elegir **Aleatorio**.
+- Toca la barra inferior para ampliar el reproductor. **Cola** distingue las
+  apariciones de una canción repetida. **Letras** sigue la pista actual y
+  permite saltar a las líneas sincronizadas en el reproductor activo.
+
+Las imágenes se cargan desde Hirmos y se mantienen en una caché acotada en
+memoria por sesión. La ficha indica el origen de las traducciones automáticas.
+El distintivo incluido conserva los términos de su proveedor, recogidos en
+[la documentación de atribución](../apps/web/public/attribution/README.md).
+
+Cuando el teléfono reproduce música en línea, Android recibe el título, el
+artista, el álbum, la portada y el progreso aunque cierres la pantalla de
+Hirmos. Si falta la portada, se muestra el icono de Hirmos. Los controles
+del sistema permiten pausar, reanudar, cambiar de pista y mover la posición.
+Android elige su presentación. Al transferir la reproducción a otro equipo,
+la aplicación retira la ficha de la sesión multimedia local.
+
+Si la música suena en otro dispositivo, la barra indica **Control remoto**.
+Desde Android puedes pausar, reanudar, cambiar de canción, elegir una fila
+de la cola, ajustar la repetición o mover la posición. El audio sigue en el
+dispositivo que lo reproduce. Solo ese dispositivo registra el progreso.
+
+Para llevar el audio al teléfono pulsa **Reproducir aquí**. Si la música
+está en pausa, **Traer aquí en pausa** conserva la posición y espera a que
+pulses ▶. Sin un reproductor activo, **Tomar control aquí** permite recuperar
+la sesión. La aplicación no inicia el audio al recuperar su proceso.
+
+Si se corta el canal de control, la barra muestra **Recuperando conexión…**
+mientras se intenta recuperar la cola del servidor. El plazo de cada intento
+de conexión, incluidos los reintentos del transporte, es de 30 segundos.
+Si se agota, la aplicación permite un solo intento adicional por visita
+al primer plano. **Reconectar** queda disponible cuando se detiene la
+recuperación automática. Volver a establecer el canal no pide el control ni
+vuelve a enviar una orden de reproducción. Un rechazo de acceso requiere
+intervención del usuario.
 
 El modo online usa el protocolo 6. El servidor gestiona la cola y el permiso
 de reproducción. Los comandos conservan su UUID al reintentarse.
@@ -60,10 +97,23 @@ de reproducción. El bloqueo parcial de CPU respeta ese mismo límite.
 Si el servidor inicia el cierre del WebSocket, el cliente lo confirma para
 que el transporte detecte la desconexión y pueda reconectar enseguida.
 
-Cuando quedan como máximo 15 segundos y el final ya está en memoria, el
-reproductor intenta preparar unos 6 segundos de la siguiente pista. Solo la
-usa si el servidor confirma la entrada prevista. Preparar una canción no
-crea una escucha. El cliente de audio usa HTTP/1.1 sobre TLS para mantener
+Cuando empieza a sonar una canción, el reproductor local consulta la ficha
+de la siguiente según la cola y la repetición. En cuanto dispone de 6 segundos
+de audio por delante o del resto completo de la pista actual, intenta preparar
+unos 6 segundos de la siguiente en memoria. Así también se aprovecha la
+precarga si pulsas «Siguiente» al principio de una canción.
+
+La precarga usa tramos de hasta 2 MiB, con un máximo de 6 MiB.
+Si el servidor confirma la entrada prevista mientras llega un tramo, Media3
+puede leer enseguida los bytes guardados y seguir con la misma respuesta.
+Si ya terminó la descarga del tramo, la conexión queda cerrada y el audio
+continúa desde el primer byte pendiente. La reproducción aún puede tardar
+si faltan los primeros datos o si la red es lenta.
+
+Una pausa, un cambio de cola o la pérdida de control descartan la preparación.
+Preparar una canción no crea una escucha. Si la fuente no admite rangos
+válidos, la pista se puede cargar de la forma habitual al seleccionarla.
+El cliente de audio usa HTTP/1.1 sobre TLS para mantener
 una lectura progresiva incluso detrás de proxies con tiempos de espera
 inferiores al intervalo entre actualizaciones de ventana de HTTP/2.
 Al terminar cada respuesta de audio cierra esa conexión. La siguiente
@@ -83,6 +133,9 @@ El bloque incluye tiempos del reproductor, rangos leídos y muestras de
 recursos, sin títulos, URL ni datos de cuenta. `totalMs` mide el tiempo
 desde el final observado hasta que Media3 indica reproducción. La salida
 de audio puede añadir latencia. La carga de batería es la del dispositivo.
+`event=next` marca la orden manual local al salir del coordinador.
+`ready` indica una precarga completa. Una fuente `selected` con
+`reused=true` también puede estar todavía en preparación.
 
 Cada avance natural medido tiene un evento `delivery` con el mismo instante.
 `via` identifica la respuesta que permitió avanzar (`ack` o `snapshot`).
@@ -94,9 +147,10 @@ esperas hasta recibir el mensaje completo. Si la atribución es dudosa,
 
 Las órdenes ya enviadas conservan su identificador ante un reintento por falta
 de confirmación. Solo una acción explícita del usuario reclama el audio.
-La interfaz permite reproducir, pausar, buscar posición, anterior/siguiente y
-repetir; confirma reemplazos cuando la cola tiene ediciones manuales. Todavía no
-incluye la gestión completa de colas, artistas, favoritos ni descargas nativas.
+La aplicación pide confirmación para reemplazar una cola editada a mano.
+Si la selección queda obsoleta por un cambio en otro equipo, pide elegir
+nuevamente. Quedan pendientes la edición completa de la cola, los favoritos,
+las playlists y las descargas nativas.
 
 ## Compilar
 
@@ -141,9 +195,11 @@ recreación de pantalla, repetición, pérdida de foco, pausa por evento simulad
 restricción de cambios del catálogo desde controladores. La aplicación no usa
 root; esta simulación es exclusiva del emulador y no certifica hardware Bluetooth.
 
-`OnlineAccessTest` comprueba contrato HTTP, reintentos seguros, cancelación,
-redirecciones, renovación, escritura protegida y cierre frente a una respuesta
-tardía. El fixture público de `player/src/androidTest/assets/online-contract.json`
+`OnlineAccessTest` comprueba el contrato HTTP, reintentos, cancelación,
+redirecciones, renovación, caché de imágenes, navegación y cierre frente
+a una respuesta tardía. `OnlinePlaybackTest` valida la selección por
+aparición, el orden de las listas y la confirmación de reemplazos.
+El fixture público de `player/src/androidTest/assets/online-contract.json`
 también se valida contra los esquemas del servidor después de compilar contracts:
 
 ```bash

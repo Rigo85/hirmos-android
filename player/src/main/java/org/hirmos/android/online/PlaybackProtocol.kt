@@ -15,8 +15,19 @@ data class PlaybackSnapshot(
     val anchor: PlaybackAnchor, val track: String?, val status: String, val phase: String,
     val position: Long, val owner: String?, val expiresAt: Long?, val repeat: String,
     val manuallyEdited: Boolean, val failureCode: String?, val retryAt: Long?,
+    val observedAt: Long? = null,
 ) {
     val index get() = queue.indexOfFirst { it.id == anchor.item }
+}
+
+/** Captured at the tap. An occurrence, not a track, identifies a row in a live queue. */
+data class QueueChoice(val session: String, val queueRevision: Long, val current: String?, val instance: String?,
+    val epoch: Long, val attempt: Int, val status: String, val item: String) {
+    constructor(snapshot: PlaybackSnapshot, item: String) : this(snapshot.session, snapshot.queueRevision,
+        snapshot.anchor.item, snapshot.anchor.instance, snapshot.anchor.epoch, snapshot.anchor.attempt, snapshot.status, item)
+    fun matches(state: PlaybackSnapshot) = session == state.session && queueRevision == state.queueRevision &&
+        current == state.anchor.item && instance == state.anchor.instance && epoch == state.anchor.epoch &&
+        attempt == state.anchor.attempt && status == state.status && item != current && state.queue.any { it.id == item }
 }
 
 /** Heartbeats and natural-end ACKs can reuse only the exact queue already known. */
@@ -56,7 +67,8 @@ class SnapshotReducer {
         return PlaybackSnapshot(session, revision, qr, queue, anchor, track, status, phase,
             json.getLong("positionMs").also { require(it in 0..86_400_000) }, nullableId(json, "activeDeviceId"),
             nullableText(json, "leaseExpiresAt")?.let { Instant.parse(it).toEpochMilli() }, repeat,
-            json.optBoolean("queueManuallyEdited", false), failure?.optString("code"), retryAt).also { value = it }
+            json.optBoolean("queueManuallyEdited", false), failure?.optString("code"), retryAt,
+            nullableText(json, "positionObservedAt")?.let { Instant.parse(it).toEpochMilli() }).also { value = it }
     }
     private fun nullableId(json: JSONObject, key: String) = nullableText(json, key)?.let(::uuid)
     private fun nullableText(json: JSONObject, key: String) = if (json.isNull(key)) null else json.getString(key)
@@ -66,6 +78,17 @@ class SnapshotReducer {
 /** Captured once per logical operation, including across an ACK retry. */
 data class PlaybackCommand(val event: String, val body: String) {
     companion object {
+        fun selectItem(snapshot: PlaybackSnapshot, choice: QueueChoice): PlaybackCommand {
+            require(choice.matches(snapshot))
+            return create("queue-edit", snapshot) {
+                put("expectedQueueRevision", choice.queueRevision)
+                put("currentQueueItemId", choice.current ?: JSONObject.NULL)
+                put("playbackInstanceId", choice.instance ?: JSONObject.NULL)
+                put("expectedStatus", choice.status)
+                put("operation", JSONObject().put("action", "select").put("itemId", choice.item))
+            }
+        }
+
         fun ended(snapshot: PlaybackSnapshot, positionMs: Long) = create("control", snapshot) {
             put("action", "next"); put("reason", "ended"); put("anchor", snapshot.anchor.json())
             put("positionMs", positionMs.coerceIn(0, 86_400_000))

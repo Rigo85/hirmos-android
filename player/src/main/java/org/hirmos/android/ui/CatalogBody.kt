@@ -1,0 +1,171 @@
+package org.hirmos.android.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import org.hirmos.android.network.*
+
+@Composable
+internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats: LibraryStats?,
+    playing: CatalogPlayback, controls: CatalogControls, available: Boolean, remaining: Long, modifier: Modifier) {
+    val lists = LibrarySection.entries.associateWith { section ->
+        key(section, section == LibrarySection.ARTISTS && state.withAlbums) { rememberLazyListState() }
+    }
+    val home = rememberLazyListState()
+    val results = key(state.results?.term) { rememberLazyListState() }
+    val details = state.history.map { detail ->
+        key(detail.key) {
+            val index = if (detail is Detail.Album) detail.focus?.let { detail.album.startIndex(it) } else null
+            // One album heading row precedes its tracks.
+            rememberLazyListState(initialFirstVisibleItemIndex = if (index == null || index < 2) 0 else index + 1) to remember { ArtistSections() }
+        }
+    }
+    val list = details.lastOrNull()?.first ?: when (state.destination) {
+        Destination.LIBRARY -> lists.getValue(state.section)
+        Destination.HOME -> home
+        Destination.SEARCH -> results
+    }
+    LaunchedEffect(state.message) { if (state.message != null) list.scrollToItem(0) }
+    val actions = remember(available, playing, controls, repository) { CatalogActions(repository, available, playing, controls) }
+    BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
+        val width = maxWidth.coerceAtMost(1100.dp)
+        val fontScale = LocalDensity.current.fontScale
+        val horizontal = if (width >= 600.dp) 30.dp else 16.dp
+        val columns = ((width - horizontal * 2 + 14.dp) / (150.dp * fontScale.coerceIn(1f, 1.2f))).toInt().coerceIn(2, 5)
+        LazyColumn(Modifier.width(width).fillMaxHeight(), state = list,
+            contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 18.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (state.message != null) item {
+                Surface(color = SurfaceRaised, shape = MaterialTheme.shapes.medium) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                        Text(state.message, fontSize = 14.sp)
+                        if (remaining > 0) Text("Disponible en $remaining s", color = Amber)
+                        if (!state.loaded) TextButton(onClick = { repository.loadPage() }, enabled = available) { Text("Reintentar") }
+                    }
+                }
+            }
+            when (val detail = state.detail) {
+                is Detail.Album -> albumDetail(detail, actions)
+                is Detail.Artist -> artistDetail(detail, actions, columns, details.last().second)
+                is Detail.Recent -> recentPage(detail, actions)
+                is Detail.Listening -> habitsPage(detail, actions, columns)
+                is Detail.Style -> {
+                    item { CatalogTitle("GÉNERO", detail.genre.name) }
+                    if (detail.genre.albums.isNotEmpty()) {
+                        item { SectionTitle("Álbumes") }
+                        albumGrid(detail.genre.albums, actions, columns)
+                    }
+                    if (detail.genre.tracks.isNotEmpty()) {
+                        item { SectionTitle("Canciones") }
+                        trackList(detail.genre.tracks, actions, "genre", source = detail.key to SongSection.GENRE)
+                    }
+                    if (detail.genre.albums.isEmpty() && detail.genre.tracks.isEmpty())
+                        item { Text("No hay música de este género en tu biblioteca.", color = Muted) }
+                }
+                null -> when (state.destination) {
+                    Destination.HOME -> homePage(state, actions, columns)
+                    Destination.SEARCH -> if (state.results == null) item {
+                        CatalogTitle("BUSCAR", "Encuentra tu música")
+                        Text("Busca un artista, un álbum o una canción en la barra superior.", color = Muted)
+                    } else searchResults(state.results, actions, columns)
+                    Destination.LIBRARY -> {
+                        item { CatalogTitle("TU COLECCIÓN", "Tu biblioteca") }
+                        item { LibraryTabs(state, stats, available, repository) }
+                        libraryPage(state, actions, columns)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryTabs(state: OnlineState, stats: LibraryStats?, available: Boolean, repository: OnlineRepository) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val scale = LocalDensity.current.fontScale
+        val columns = if (maxWidth / scale < 286.dp) 2 else 4
+        val compact = maxWidth / scale / columns < 85.dp
+        Column {
+            LibrarySection.entries.chunked(columns).forEach { sections ->
+                Row(Modifier.fillMaxWidth()) {
+                    for (section in sections) {
+                        val (label, count) = when (section) {
+                            LibrarySection.ALBUMS -> "Álbumes" to stats?.albums
+                            LibrarySection.ARTISTS -> "Artistas" to if (state.withAlbums) state.artists?.total else stats?.artists
+                            LibrarySection.TRACKS -> "Canciones" to stats?.tracks
+                            LibrarySection.GENRES -> "Géneros" to stats?.genres
+                        }
+                        val active = section == state.section
+                        Column(Modifier.weight(1f).heightIn(min = 48.dp)
+                            .selectable(active, available, role = Role.Tab) { repository.navigate(Destination.LIBRARY, section) },
+                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Bottom) {
+                            Text(label, fontWeight = FontWeight.Bold, fontSize = if (compact) 13.sp else 15.sp,
+                                lineHeight = 19.sp, color = if (active) Amber else Muted)
+                            if (count != null) Text(count.toString(), color = Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                            Box(Modifier.padding(top = 6.dp).fillMaxWidth().height(2.dp).background(if (active) Amber else Line))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun LazyListScope.libraryPage(state: OnlineState, actions: CatalogActions, columns: Int) {
+    val repository = actions.repository
+    fun more(label: String) {
+        item { MoreButton(label, actions.enabled) { repository.loadPage(more = true) } }
+    }
+    when (state.section) {
+        LibrarySection.ALBUMS -> {
+            if (state.libraryLoaded && state.albums.isEmpty()) item { Text("Todavía no hay álbumes disponibles.", color = Muted) }
+            albumGrid(state.albums, actions, columns)
+            if (state.nextCursor != null) more("Cargar más álbumes")
+        }
+        LibrarySection.ARTISTS -> {
+            item {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(state.withAlbums,
+                    enabled = actions.enabled, role = Role.Checkbox, onValueChange = { repository.loadPage(filter = it) }),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(state.withAlbums, null, enabled = actions.enabled)
+                    Text("Solo artistas con álbumes", fontSize = 14.sp, modifier = Modifier.padding(start = 10.dp))
+                }
+            }
+            val page = state.artists ?: return
+            if (page.artists.isEmpty()) item { Text("No hay artistas para esta selección.", color = Muted) }
+            artistGrid(page.artists, actions, columns)
+            if (page.nextCursor != null) more("Cargar más artistas")
+        }
+        LibrarySection.TRACKS -> {
+            val page = state.songs ?: return
+            if (page.tracks.isEmpty()) item { Text("Todavía no hay canciones.", color = Muted) }
+            trackList(page.tracks, actions, "library")
+            if (page.nextCursor != null) more("Cargar más canciones")
+        }
+        LibrarySection.GENRES -> {
+            val genres = state.genres ?: return
+            if (genres.isEmpty()) item { Text("Todavía no hay géneros.", color = Muted) }
+            grid(genres, columns, "genres") { genre ->
+                Column(Modifier.fillMaxWidth().background(SurfaceRaised, RoundedCornerShape(14.dp))
+                    .clickable(enabled = actions.enabled) { repository.openGenre(genre) }.padding(14.dp)) {
+                    Text(genre.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(albumCount(genre.albumCount), color = Amber, fontSize = 12.sp)
+                    Text(songCount(genre.songCount), color = Muted, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}

@@ -4,7 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.hirmos.android.network.RemoteAlbum
+import org.hirmos.android.network.PlaybackSelection
 import org.hirmos.android.network.RemoteTrack
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,8 +29,10 @@ class OnlineCoordinator(
     private var loading: Job? = null
     private var loadingAnchor: PlaybackAnchor? = null
     private var loaded: PlaybackAnchor? = null
-    private data class Prediction(val session: String, val revision: Long, val from: PlaybackAnchor,
+    private class Prediction(val session: String, val revision: Long, val from: PlaybackAnchor,
         val repeat: String, val entry: QueueEntry) {
+        var lookupJob: Job? = null
+        var attempted = false
         fun compatible(state: PlaybackSnapshot) = state.session == session && state.queueRevision == revision &&
             state.repeat == repeat && state.anchor.epoch == from.epoch && state.status == "playing" &&
             state.phase !in setOf("error", "blocked")
@@ -39,7 +41,6 @@ class OnlineCoordinator(
             state.position == 0L
     }
     private var prediction: Prediction? = null
-    private var preparing: Job? = null
     private var ended: PlaybackAnchor? = null
     private data class PendingEnd(val state: PlaybackSnapshot, val deadline: Long, val timer: Job)
     private var pendingEnd: PendingEnd? = null
@@ -54,7 +55,7 @@ class OnlineCoordinator(
     private var lastAdvance = 0L
     private var lastPosition = 0L
     private var failurePending: PlaybackAnchor? = null
-    private var pendingAlbum: Pair<RemoteAlbum, Int>? = null
+    private var pendingSelection: PlaybackSelection? = null
     private val metadata = object : LinkedHashMap<String, RemoteTrack>(64, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RemoteTrack>?) = size > 128
     }
@@ -68,89 +69,144 @@ class OnlineCoordinator(
     val connected get() = active && transport.status.value == SocketStatus.CONNECTED &&
         current != null && synchronizedConnection == transport.connectionId
     private fun discardPrediction() {
+        val old = prediction
         prediction = null
-        preparing?.cancel()
-        preparing = null
+        old?.lookupJob?.cancel()
         audio.cancelPreload()
     }
 
-    // A hint about one queue entry, never a local decision to advance or report playback.
+    // A manual Next can arrive at any position. Resolve one entry when playback
+    // starts, but give the current audio first use of a slow connection.
     private fun anticipate(state: PlaybackSnapshot) {
-        if (prediction != null || loaded != state.anchor || state.status != "playing" || state.anchor == ended ||
+        if (!connected || !owns(state) || loaded != state.anchor || state.status != "playing" || state.anchor == ended ||
             (work?.isActive == true && !projection.state.value.reporting) ||
             !audio.playing || audio.suppressed || pauseRequested || failurePending != null ||
-            audio.duration - audio.position !in 1L..15_000L || !audio.bufferedToEnd ||
-            transport.status.value != SocketStatus.CONNECTED || synchronizedConnection != transport.connectionId) return
+            state.phase in setOf("error", "blocked")) return
+        val plan = prediction ?: predict(state) ?: return
+        if (plan.from != state.anchor || plan.attempted || !plan.compatible(state) ||
+            (!audio.bufferedToEnd && audio.bufferedAheadMs < NEXT_AUDIO_MS)) return
+        val track = metadata[plan.entry.track] ?: return
+        plan.attempted = true
+        try {
+            audio.preload(track)
+        } catch (_: Exception) {
+            // No retry loop. The confirmed selection still has the ordinary loading path.
+            audio.cancelPreload()
+            Log.w("HirmosOnline", "preload=unavailable")
+        }
+    }
+
+    private fun predict(state: PlaybackSnapshot): Prediction? {
         val index = state.index
-        if (index < 0) return
+        if (index < 0) return null
         val next = when (state.repeat) {
             "one" -> state.queue[index]
             "all" -> state.queue[(index + 1) % state.queue.size]
-            else -> state.queue.getOrNull(index + 1) ?: return
+            else -> state.queue.getOrNull(index + 1) ?: return null
         }
         val plan = Prediction(state.session, state.queueRevision, state.anchor, state.repeat, next)
         prediction = plan
-        preparing = scope.launch {
+        if (metadata.containsKey(next.track)) return plan
+        plan.lookupJob = scope.launch {
             try {
-                val track = metadata[next.track] ?: withTimeoutOrNull(4_000) { lookup(next.track) } ?: return@launch
+                val track = withTimeoutOrNull(4_000) { lookup(next.track) } ?: return@launch
                 ensureActive()
-                if (track.id != next.track || prediction !== plan || !owns() || !audio.playing ||
-                    current?.anchor != plan.from || pauseRequested || !audio.bufferedToEnd ||
-                    transport.status.value != SocketStatus.CONNECTED || synchronizedConnection != transport.connectionId ||
-                    audio.duration - audio.position !in 1L..15_000L) return@launch
+                val latest = current ?: return@launch
+                if (track.id != next.track || prediction !== plan || !owns(latest) || !plan.compatible(latest) ||
+                    (latest.anchor != plan.from && !plan.confirmed(latest))) return@launch
                 metadata[next.track] = track
-                audio.preload(track)
+                if (latest.anchor == plan.from) anticipate(latest)
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
-                // Keep the prediction as an attempt marker. Normal playback can still load on demand.
-                audio.cancelPreload()
-                Log.w("HirmosOnline", "preload=unavailable")
-            }
+            catch (_: Exception) { Log.w("HirmosOnline", "preload=metadata_unavailable") }
         }
+        return plan
     }
     fun owns(snapshot: PlaybackSnapshot? = current): Boolean = snapshot != null && !stopped && !blocked &&
         snapshot.owner == deviceId && permitEpoch == snapshot.anchor.epoch && clock.remaining(snapshot.expiresAt) > 0
 
+    private fun remoteTarget(state: PlaybackSnapshot? = current): RemoteTarget? {
+        if (!active || state?.track == null || state.owner == null || state.owner == deviceId ||
+            clock.remaining(state.expiresAt) == 0L) return null
+        return RemoteTarget(state.session, state.anchor)
+    }
+
+    private fun displayPosition(state: PlaybackSnapshot?, remote: RemoteTarget?, connected: Boolean): Long {
+        if (owns(state)) return audio.position
+        if (state == null) return 0
+        if (!connected || remote == null || state.status != "playing" ||
+            (state.phase != "playing" && state.phase != "unknown") || state.observedAt == null) return state.position
+        return (state.position + clock.displayElapsed(state.observedAt)).coerceAtMost(86_400_000)
+    }
+
     init {
         audio.clear()
-        projection.mutable.value = OnlinePlaybackState(active = true)
+        projection.mutable.value = OnlinePlaybackState(active = true, connecting = true)
         scope.launch {
             transport.status.collect { status ->
                 metrics?.connection(status)
+                if (status != SocketStatus.CONNECTED && prediction != null) discardPrediction()
                 update()
             }
         }
         scope.launch { while (isActive) { delay(1000); tick() } }
     }
 
+    // Selecting content is not a request to take audio from another player.
+    private fun select(expected: PlaybackAnchor? = null, build: (PlaybackSnapshot) -> PlaybackCommand) {
+        val target = projection.state.value.remote
+        execute(userIntent = target == null, expected = expected, remote = target, build = build)
+    }
     fun selectTrack(id: String) {
         require(id.length in 1..2048)
         if (work?.isActive == true) {
             update(message = "El reproductor sigue ocupado. Vuelve a elegir la canción.")
             return
         }
-        pendingAlbum = null
+        pendingSelection = null
         cancelPendingEnd()
         discardPrediction()
-        execute(userIntent = true) { PlaybackCommand.create("select", it) { put("trackRef", id) } }
+        select { PlaybackCommand.create("select", it) { put("trackRef", id) } }
     }
-    fun selectAlbum(album: RemoteAlbum, index: Int = 0, replacement: Long? = null) {
-        if (work?.isActive == true || album.tracks.isEmpty() || album.tracks.size > 5000 || index !in album.tracks.indices) return
+    fun selectQueueItem(choice: QueueChoice) {
+        val basis = current
+        if (basis == null || !connected || !choice.matches(basis) || work?.isActive == true) {
+            update(message = "La cola cambió o sigue ocupada. Revisa la canción y vuelve a intentarlo.")
+            return
+        }
+        pendingSelection = null
         cancelPendingEnd()
         discardPrediction()
-        album.tracks.forEach { metadata[it.id] = it }
-        pendingAlbum = album to index
-        execute(userIntent = true) { before ->
+        select(basis.anchor) { PlaybackCommand.selectItem(it, choice) }
+    }
+    fun selectContext(selection: PlaybackSelection, replacement: Long? = null) {
+        if (work?.isActive == true) {
+            update(message = "El reproductor sigue ocupado. Vuelve a elegir la canción.")
+            return
+        }
+        cancelPendingEnd()
+        discardPrediction()
+        selection.tracks.forEach { metadata[it.id] = it }
+        pendingSelection = selection
+        projection.mutable.value = projection.state.value.copy(replaceQueueRevision = null)
+        select { before ->
             PlaybackCommand.create("select-context", before) {
-                put("trackRefs", JSONArray(album.tracks.map { it.id })); put("selectedIndex", index)
-                put("contextType", "album"); put("contextRef", album.id)
+                put("trackRefs", JSONArray(selection.tracks.map { it.id }))
+                put("selectedIndex", selection.index)
+                put("contextType", selection.type)
+                put("contextRef", selection.reference)
                 if (replacement != null) put("replaceQueueRevision", replacement)
             }
         }
     }
-    fun confirmReplace() { pendingAlbum?.let { (album, index) ->
-        projection.state.value.replaceQueueRevision?.let { selectAlbum(album, index, it) }
-    } }
+    fun confirmReplace() {
+        val selection = pendingSelection ?: return
+        val revision = projection.state.value.replaceQueueRevision ?: return
+        selectContext(selection, revision)
+    }
+    fun keepQueue() {
+        pendingSelection = null
+        projection.mutable.value = projection.state.value.copy(replaceQueueRevision = null, message = null)
+    }
     fun claim() {
         if (!connected) {
             metrics?.claim(PlaybackMetrics.Claim.UNAVAILABLE)
@@ -160,14 +216,27 @@ class OnlineCoordinator(
         if (owns() || work?.isActive == true) return
         execute(userIntent = true) { PlaybackCommand.create("claim", it) }
     }
-    fun control(action: String, position: Long? = null) {
+    fun control(action: String, position: Long? = null, remote: RemoteTarget? = null) {
         require(action in setOf("play", "pause", "next", "previous", "seek", "retry"))
+        if (remote != null) {
+            if (!connected || remoteTarget() != remote || work?.isActive == true) {
+                update(message = "El reproductor cambió o está ocupado. Revisa la reproducción.")
+                return
+            }
+            if (action == "play" && current?.phase == "awaiting_interaction") {
+                update(message = "El otro dispositivo necesita que autorices el audio allí.")
+                return
+            }
+        } else if (!owns()) {
+            update(message = "No hay reproducción local activa. Revisa el dispositivo de salida.")
+            return
+        }
         if (action != "next") discardPrediction()
         cancelPendingEnd()
         if (action == "retry" && current?.retryAt?.let { clock.remaining(it) > 0 } == true) {
             update(message = "El servidor pidió esperar antes de reintentar."); return
         }
-        if (action == "pause") {
+        if (action == "pause" && remote == null) {
             cancelPendingSelection()
             pendingControl = null
             pauseRequested = true; audio.pause(); guard.release(); update()
@@ -178,10 +247,17 @@ class OnlineCoordinator(
             current?.let { pendingControl = Triple(it.anchor, action, position) }
             return
         }
-        execute(userIntent = action in setOf("play", "retry")) { before ->
+        if (action == "next" && remote == null && connected) metrics?.manualNext()
+        // A remote Play is a command to the current renderer. It never authorizes
+        // this audio engine, even if the lease expires while the ACK is in flight.
+        execute(userIntent = remote == null && action in setOf("play", "retry"), remote = remote) { before ->
             PlaybackCommand.create("control", before) {
                 put("action", action); put("reason", "user"); put("anchor", before.anchor.json())
-                val actual = position ?: if (action == "previous" && owns(before)) audio.position else null
+                val actual = when {
+                    remote != null && action != "seek" -> null
+                    action == "previous" && owns(before) -> audio.position
+                    else -> position
+                }
                 actual?.let { put("positionMs", it.coerceIn(0, 86_400_000)) }
             }
         }
@@ -201,6 +277,9 @@ class OnlineCoordinator(
     fun audioChanged() {
         if (stopped) return
         val state = current ?: return
+        if (audio.buffering && loaded == state.anchor && prediction?.from == state.anchor &&
+            prediction?.attempted == true) audio.cancelPreload()
+        if (audio.playing) anticipate(state)
         if (audio.ended && owns(state) && loaded == state.anchor && state.status == "playing" &&
             !pauseRequested && ended != state.anchor && failurePending == null) {
             ended = state.anchor
@@ -267,6 +346,7 @@ class OnlineCoordinator(
 
     private fun execute(userIntent: Boolean = false, expected: PlaybackAnchor? = null, transition: Boolean = false,
         timeoutMs: Long = 12_000, reporting: Boolean = false,
+        remote: RemoteTarget? = null,
         build: (PlaybackSnapshot) -> PlaybackCommand) {
         if (stopped || blocked || work?.isActive == true) { if (transition) guard.release(); return }
         val before = current
@@ -281,6 +361,10 @@ class OnlineCoordinator(
                 withTimeout(timeoutMs) {
                     var basis: PlaybackSnapshot = before
                     for (logicalAttempt in 0..1) {
+                        if (remote != null && (!connected || remoteTarget() != remote || remoteTarget(basis) != remote)) {
+                            update(message = "Cambió la reproducción en el otro dispositivo.")
+                            return@withTimeout
+                        }
                         val command = build(basis)
                         if (command.event == "playback:claim") metrics?.claim(PlaybackMetrics.Claim.REQUEST)
                         if (transition) {
@@ -315,7 +399,8 @@ class OnlineCoordinator(
                                 next.anchor.epoch == acknowledged.getLong("leaseEpoch") &&
                                 next.anchor.item == acknowledged.optString("currentQueueItemId") &&
                                 next.anchor.instance == acknowledged.optString("playbackInstanceId")) permitEpoch = next.anchor.epoch
-                            projection.mutable.value = projection.state.value.copy(replaceQueueRevision = null)
+                            if (command.event == "playback:select-context") pendingSelection = null
+                            if (pendingSelection == null) projection.mutable.value = projection.state.value.copy(replaceQueueRevision = null)
                             reconcile(); loading?.join()
                             return@withTimeout
                         }
@@ -325,7 +410,7 @@ class OnlineCoordinator(
                             update(message = "La cola tiene cambios manuales. Confirma si quieres reemplazarla."); return@withTimeout
                         }
                         // Only a version-only conflict of the same execution/queue can be rebased once.
-                        if (logicalAttempt == 0 && error.isNullOrEmpty() && next.session == before.session &&
+                        if (command.event != "playback:queue-edit" && logicalAttempt == 0 && error.isNullOrEmpty() && next.session == before.session &&
                             next.anchor == before.anchor && next.queueRevision == before.queueRevision &&
                             (!transition || (owns(next) && !pauseRequested && next.status == "playing" &&
                                 next.repeat == before.repeat && next.phase !in setOf("error", "blocked")))) { basis = next; continue }
@@ -368,8 +453,11 @@ class OnlineCoordinator(
         return try { reduction.withLock {
             val next = withContext(Dispatchers.Default) { reducer.accept(wire) }
             if (next == null) { transport.sync(); return@withLock null }
-            if (connection == transport.connectionId && wire.has("queue") && wire.getLong("revision") == next.revision)
+            if (connection != null && connection == transport.connectionId && transport.status.value == SocketStatus.CONNECTED &&
+                wire.optJSONArray("queue") != null && wire.getLong("revision") == next.revision) {
                 synchronizedConnection = connection
+                transport.queueAccepted(connection)
+            }
             // The socket can deliver the authoritative change before the command reply.
             // Time only uninterrupted advances. Ignore delayed replies after starting the next item.
             val old = current
@@ -395,7 +483,6 @@ class OnlineCoordinator(
         prediction?.let { plan ->
             if (!owns(state) || pauseRequested || !plan.compatible(state) ||
                 (state.anchor != plan.from && !plan.confirmed(state))) discardPrediction()
-            else if (state.anchor != plan.from) preparing?.cancel()
         }
         if (!owns(state) || state.track == null || state.status == "stopped") {
             if (projection.state.value.track?.id != state.track) projection.mutable.value = projection.state.value.copy(track = null)
@@ -412,6 +499,9 @@ class OnlineCoordinator(
             projection.mutable.value = projection.state.value.copy(track = null)
             loading = scope.launch {
                 try {
+                    // Share a pending lookup only with the exact entry the server confirmed.
+                    prediction?.takeIf { it.confirmed(state) }?.lookupJob?.join()
+                    ensureActive()
                     val track = metadata[state.track] ?: (withTimeoutOrNull(8000) { lookup(state.track) }
                         ?: throw org.hirmos.android.network.OnlineFailure(org.hirmos.android.network.OnlineFailure.Kind.NETWORK))
                         .also { metadata[it.id] = it }
@@ -447,17 +537,28 @@ class OnlineCoordinator(
             discardPrediction()
             if (loaded != null) { permitEpoch = null; loading?.cancel(); loaded = null; guard.release(); audio.clear()
                 update(message = "El control local terminó. Puedes volver a tomarlo aquí.") }
+            else {
+                val displayed = projection.state.value
+                val remote = displayed.remote ?: return
+                if (clock.remaining(state.expiresAt) == 0L) update()
+                else if (connected && state.status == "playing") {
+                    // This is only a UI clock. Never refresh the local MediaSession on a remote tick.
+                    val position = displayPosition(state, remote, true)
+                    if (displayed.positionMs != position) projection.mutable.value = displayed.copy(positionMs = position)
+                }
+            }
             return
         }
         val now = clock.monotonic()
         val position = audio.position
-        if (!audio.ended && audio.duration - position > 15_000 && prediction != null) discardPrediction()
         anticipate(state)
         if (audio.suppressed || state.status != "playing" || pauseRequested) lastAdvance = now
         if (audio.playing && position > lastPosition + 100) { lastAdvance = now; lastPosition = position }
         if (loaded == state.anchor && state.status == "playing" && !pauseRequested && !audio.suppressed &&
             !audio.ended && failurePending == null && now - lastAdvance > 25_000) audioFailed("service_unavailable")
-        if (now - lastReport >= 5000 && work?.isActive != true && loaded == state.anchor &&
+        // A background heartbeat has no user to warn. Once the new queue is authoritative,
+        // send the current position on the next tick, never a report for the old connection.
+        if (connected && now - lastReport >= 5000 && work?.isActive != true && loaded == state.anchor &&
             state.phase !in setOf("error", "blocked") && ended != state.anchor && failurePending == null) {
             lastReport = now
             execute(expected = state.anchor, reporting = true) { before -> PlaybackCommand.create("update", before) {
@@ -472,9 +573,11 @@ class OnlineCoordinator(
     private fun update(busy: Boolean = projection.state.value.busy, connected: Boolean = this.connected,
         message: String? = projection.state.value.message, reporting: Boolean = busy && projection.state.value.reporting) {
         if (stopped) return
+        val remote = remoteTarget()
         projection.mutable.value = projection.state.value.copy(active = !stopped, busy = busy, connected = connected, reporting = reporting,
+            connecting = active && !connected, recoverable = blocked && transport.recoverableClose,
             snapshot = current, ownsAudio = owns(), playing = owns() && audio.playing,
-            positionMs = if (owns()) audio.position else current?.position ?: 0, message = message)
+            remote = remote, positionMs = displayPosition(current, remote, connected), message = message)
         changed()
     }
     private fun terminal(message: String) {

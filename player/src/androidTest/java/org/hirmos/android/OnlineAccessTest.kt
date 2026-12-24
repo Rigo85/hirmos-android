@@ -9,6 +9,7 @@ import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import org.hirmos.android.data.*
 import org.hirmos.android.network.*
+import org.hirmos.android.online.SessionArtwork
 import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.Assert.*
@@ -32,6 +33,80 @@ class OnlineAccessTest {
             .put("artists", JSONArray().put(fixture.getJSONObject("artist"))))
         assertEquals(search.albums.single().id, search.tracks.single().albumId)
         assertEquals("artist-reference", search.artists.single().id)
+        assertEquals("artist-reference", search.tracks.single().artistId)
+    }
+    @Test fun homeAndHabitsReadTheSameActivityFromTheContract() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context
+        val fixture = JSONObject(context.assets.open("online-contract.json").bufferedReader().use { it.readText() })
+        val artist = fixture.getJSONObject("artist")
+        val metrics = fixture.getJSONObject("habitMetrics")
+        for (key in metrics.keys()) artist.put(key, metrics.get(key))
+        val artists = JSONArray().put(artist)
+        val home = OnlineJson.home(JSONObject().put("recentlyPlayed", fixture.getJSONObject("album").getJSONArray("tracks"))
+            .put("topArtists", artists).put("recentlyAdded", JSONArray()).put("rediscover", JSONArray()))
+        assertEquals("artist-reference", home.recent.single().artistId)
+        assertEquals(ListeningTotals(2, 3, 90000, 1, false, 1), home.artists.single().totals)
+        val page = JSONObject().put("kind", "artists").put("period", "30d").put("artists", artists)
+            .put("dataSince", JSONObject.NULL).put("albums", JSONArray()).put("tracks", JSONArray()).put("nextCursor", JSONObject.NULL)
+        assertEquals(home.artists, OnlineJson.habits(page, HabitQuery()).artists)
+        assertTrue(runCatching { OnlineJson.habits(page, HabitQuery(period = HabitPeriod.ALL)) }.isFailure)
+        artist.put("listenedMs", -1)
+        assertTrue(runCatching { OnlineJson.habits(page, HabitQuery()) }.isFailure)
+    }
+    @Test fun lyricsPreferTimedLinesAndApplyTheSameOffsetInBothDirections() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context
+        val fixture = JSONObject(context.assets.open("online-contract.json").bufferedReader().use { it.readText() })
+        assertEquals(1, OnlineJson.stats(fixture.getJSONObject("stats"))?.tracks)
+        val json = fixture.getJSONObject("lyrics")
+        val lyric = Lyrics.parse(json)
+        assertTrue(lyric.synced)
+        assertEquals(0, lyric.activeLine(1249))
+        assertEquals(1, lyric.activeLine(1250))
+        assertEquals(1250L, lyric.seekPosition(1))
+        assertEquals(0L, lyric.seekPosition(0))
+        assertNull(lyric.seekPosition(2))
+        assertEquals("señal", lyric.lines[1].words.last().text)
+        val delayed = Lyrics.parse(json.put("adjustmentMs", -250))
+        assertEquals(-1, delayed.activeLine(0))
+        assertEquals(1750L, delayed.seekPosition(1))
+        json.getJSONArray("lyrics").remove(1)
+        val plain = Lyrics.parse(json)
+        assertEquals("Primera señal", plain.lines.single().text)
+        assertNull(plain.seekPosition(0))
+        assertEquals(-1, plain.activeLine(0))
+        json.put("lyrics", JSONArray())
+        assertTrue(Lyrics.parse(json.put("availability", "temporarily_unavailable")).temporary)
+        assertFalse(Lyrics.parse(json.put("availability", "not_found")).temporary)
+    }
+
+    @Test fun queueLookupPreservesPartialResultsAndNeverTreatsTimeoutAsAbsence() = runBlocking {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context
+        val fixture = JSONObject(context.assets.open("online-contract.json").bufferedReader().use { it.readText() })
+        MockWebServer().use { server ->
+            server.start()
+            val http = HirmosHttp(true)
+            val origin = server.url("/").toString().replace("localhost", "127.0.0.1")
+            val access = AccessRecord(origin.trimEnd('/'), info(), "hirmos_session=" + "x".repeat(43) + "; Path=/; HttpOnly; Max-Age=86400")
+            val response = JSONObject().put("tracks", fixture.getJSONObject("album").getJSONArray("tracks"))
+                .put("failures", JSONArray().put(JSONObject().put("reference", "gone").put("code", "not_found"))
+                    .put(JSONObject().put("reference", "later").put("code", "timeout").put("retryAfterMs", 3000)))
+            server.enqueue(reply(200, response.toString()).build())
+            val refs = listOf("track-reference", "gone", "later")
+            val result = http.lookup(access, refs)
+            assertEquals(setOf("gone"), result.missing)
+            assertEquals("Primera señal", result.found["track-reference"]?.title)
+            assertEquals(3000L, result.retryAfterMs)
+            val request = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("POST", request.method)
+            assertEquals("/api/music/tracks/resolve", request.url.encodedPath)
+            assertNotNull(request.headers["Cookie"])
+            assertTrue(runCatching { TrackLookup.parse(response, listOf("other")) }.isFailure)
+            assertTrue(runCatching { http.lookup(access, List(51) { it.toString() }) }.isFailure)
+            server.enqueue(reply(200, fixture.getJSONObject("lyrics").toString()).build())
+            assertTrue(http.lyrics(access, "track-reference").synced)
+            assertEquals("/api/music/tracks/track-reference/lyrics", server.takeRequest(2, TimeUnit.SECONDS)!!.url.encodedPath)
+            assertEquals(2, server.requestCount)
+        }
     }
     private val account = Account("11111111-1111-4111-8111-111111111111", "listener@example.test", "Prueba", "user")
     private fun info() = SessionInfo(account, System.currentTimeMillis() + 86_400_000)
@@ -135,6 +210,280 @@ class OnlineAccessTest {
             assertEquals("/api/library/artists/abc/tracks", server.takeRequest(2, TimeUnit.SECONDS)!!.url.encodedPath)
         }
     }
+    @Test fun acceptsOnlyHirmosArtworkReferences() {
+        val base = "/api/music/covers/"
+        val ref = requireNotNull(ArtworkRef.parse(base + "Ab_-01"))
+        assertFalse(ref.portrait)
+        assertTrue(ArtworkRef.parse("/api/library/artists/Ab_-01/image")!!.portrait)
+        listOf(null, base, base + "a?size=12", base + "a/..", base + "%2F", "//other.example.test" + base + "a",
+            "https://other.example.test" + base + "a", base + "x".repeat(2049),
+            "/api/library/artists/abc/image#x", "/api/music/tracks/s/stream").forEach { assertNull(ArtworkRef.parse(it)) }
+        assertTrue(runCatching { ArtworkKey(ref, 9999) }.isFailure)
+    }
+    @Test fun picturesCheckAccountMimeAndConditionalGet() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val http = HirmosHttp(true)
+            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val access = AccessRecord(origin.origin, info(), "hirmos_session=" + "x".repeat(43) + "; Path=/; HttpOnly; Max-Age=86400")
+            val key = ArtworkKey(ArtworkRef.parse("/api/music/covers/abc")!!, 128)
+            val portrait = ArtworkKey(ArtworkRef.parse("/api/library/artists/abc/image")!!, 320)
+            val bitmap = android.graphics.Bitmap.createBitmap(680, 680, android.graphics.Bitmap.Config.ARGB_8888)
+            val buffer = okio.Buffer()
+            assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, buffer.outputStream()))
+            fun imageReply(user: String) = MockResponse.Builder().addHeader("x-hirmos-account-id", user)
+                .addHeader("Content-Type", "image/png").addHeader("ETag", "\"photo\"")
+            server.enqueue(imageReply(account.id).body(buffer.clone()).build())
+            val result = http.artwork(access, key, null) as ArtworkReply.Image
+            assertTrue(result.bitmap.width in 1..192)
+            assertEquals("\"photo\"", result.tag)
+            val first = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertNotNull(first.headers["Cookie"])
+            assertEquals("/api/music/covers/abc", first.url.encodedPath)
+            assertEquals("128", first.url.queryParameter("size"))
+            server.enqueue(imageReply(account.id).code(304).build())
+            assertEquals(ArtworkReply.Unchanged, http.artwork(access, key, result.tag))
+            assertEquals(result.tag, server.takeRequest(2, TimeUnit.SECONDS)!!.headers["If-None-Match"])
+            server.enqueue(imageReply(account.id).code(404).build())
+            assertEquals(ArtworkReply.Absent, http.artwork(access, portrait, null))
+            assertEquals("/api/library/artists/abc/image", server.takeRequest(2, TimeUnit.SECONDS)!!.url.encodedPath)
+            server.enqueue(imageReply("other").body(buffer).build())
+            assertEquals(OnlineFailure.Kind.ACCOUNT_CHANGED, failure { http.artwork(access, portrait, null) }.kind)
+            server.enqueue(imageReply(account.id).body("<html/>").build())
+            assertEquals(OnlineFailure.Kind.RESPONSE, failure { http.artwork(access, key, null) }.kind)
+            assertEquals(5, server.requestCount)
+        }
+    }
+    @Test fun picturesShareConcurrentReadsRevalidateAndDiscardOnAbsence() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val key = ArtworkKey(ArtworkRef.parse("/api/music/covers/xyz")!!, 320)
+            val bitmap = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+            var requests = 0
+            val gate = CompletableDeferred<Unit>()
+            val pool = ArtworkPool(scope) { _, tag ->
+                requests++
+                gate.await()
+                when (requests) {
+                    1 -> ArtworkReply.Image(bitmap, "v1")
+                    2 -> { assertEquals("v1", tag); ArtworkReply.Unchanged }
+                    3 -> throw OnlineFailure(OnlineFailure.Kind.UNAVAILABLE)
+                    else -> ArtworkReply.Absent
+                }
+            }
+            withContext(Dispatchers.Main) {
+                val first = async(start = CoroutineStart.UNDISPATCHED) { pool.load(key) }
+                val second = async(start = CoroutineStart.UNDISPATCHED) { pool.load(key) }
+                first.cancelAndJoin()
+                gate.complete(Unit)
+                assertSame(bitmap, second.await())
+            }
+            assertEquals(1, requests)
+            assertSame(bitmap, pool.load(key))
+            assertSame(bitmap, pool.load(key))
+            assertNull(pool.load(key))
+            assertNull(pool.cached(key))
+            assertEquals(4, requests)
+        } finally { scope.cancel() }
+    }
+    @Test fun serviceSharesCoverAndRejectsLateImagesEvenWhenThereIsAnotherViewer() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            withTimeout(10_000) { withContext(Dispatchers.Main) {
+                val a = requireNotNull(ArtworkRef.parse("/api/music/covers/first"))
+                val b = requireNotNull(ArtworkRef.parse("/api/music/covers/second"))
+                val started = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val published = CompletableDeferred<Unit>()
+                val loads = mutableListOf<ArtworkKey>()
+                val pool = ArtworkPool(scope) { key, _ ->
+                    loads.add(key)
+                    if (key.ref == a) { started.complete(Unit); release.await() }
+                    val bitmap = android.graphics.Bitmap.createBitmap(450, 225, android.graphics.Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(if (key.ref == a) android.graphics.Color.RED else android.graphics.Color.BLUE)
+                    ArtworkReply.Image(bitmap, null)
+                }
+                val artwork = SessionArtwork(scope) { error("Unexpected fallback") }
+                var callbacks = 0
+                artwork.select(pool, a) { callbacks++ }
+                started.await()
+                assertNull(artwork.bytesFor(pool, a))
+                val row = async(start = CoroutineStart.UNDISPATCHED) { pool.load(ArtworkKey(a, 320)) }
+                artwork.select(pool, b) { callbacks++; published.complete(Unit) }
+                published.await()
+                val bytes = requireNotNull(artwork.bytesFor(pool, b))
+                assertTrue(bytes.size in 1..128 * 1024)
+                val cover = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                assertEquals(320, cover.width)
+                assertEquals(160, cover.height)
+                assertTrue(android.graphics.Color.blue(cover.getPixel(1, 1)) > 240)
+                release.complete(Unit)
+                assertNotNull(row.await())
+                repeat(25) { artwork.select(pool, b) { callbacks++ } }
+                assertEquals(1, callbacks)
+                assertSame(bytes, artwork.bytesFor(pool, b))
+                assertNull(artwork.bytesFor(pool, a))
+                assertEquals(listOf(ArtworkKey(a, 320), ArtworkKey(b, 320)), loads)
+                val other = ArtworkPool(scope) { _, _ -> ArtworkReply.Absent }
+                assertNull(artwork.bytesFor(other, b))
+                artwork.clear()
+                assertNull(artwork.bytesFor(pool, b))
+                pool.close()
+                assertNull(pool.cached(ArtworkKey(b, 320)))
+                assertNull(pool.load(ArtworkKey(b, 320)))
+            } }
+        } finally { scope.cancel() }
+    }
+    @Test fun serviceUsesBundledPictureForMissingAndUnavailableCoversOnlyWhileSelected() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            withTimeout(10_000) { withContext(Dispatchers.Main) {
+                val local = ApplicationProvider.getApplicationContext<Context>().resources
+                    .openRawResource(R.raw.hirmos_cover).use { it.readBytes() }
+                val artwork = SessionArtwork(scope) { local }
+                var requests = 0
+                val loading = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val pool = ArtworkPool(scope) { key, _ ->
+                    requests++
+                    if (key.ref.id != "missing") throw OnlineFailure(OnlineFailure.Kind.NETWORK)
+                    loading.complete(Unit)
+                    resume.await()
+                    ArtworkReply.Absent
+                }
+                for (ref in listOf(null, ArtworkRef.parse("/api/music/covers/missing"),
+                        ArtworkRef.parse("/api/music/covers/unavailable"), ArtworkRef.parse("/api/library/artists/a/image"))) {
+                    val published = CompletableDeferred<Unit>()
+                    artwork.select(pool, ref) { published.complete(Unit) }
+                    // A bundled fallback may finish immediately. Only assert the intermediate
+                    // empty state when we control completion of the new request.
+                    if (ref?.id == "missing") {
+                        loading.await()
+                        assertNull(artwork.bytesFor(pool, null))
+                        assertNull(artwork.bytesFor(pool, ref))
+                        resume.complete(Unit)
+                    }
+                    published.await()
+                    assertArrayEquals(local, artwork.bytesFor(pool, ref))
+                }
+                assertEquals(2, requests)
+                pool.close()
+                assertNull(artwork.bytesFor(pool, ArtworkRef.parse("/api/library/artists/a/image")))
+            } }
+        } finally { scope.cancel() }
+    }
+    @Test fun homeKeepsNavigationAndValidatesVisibleActivityBeforePlaying() = runBlocking {
+        val gateway = FakeGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            assertEquals(Destination.HOME, await(repository) { it.phase == AccessPhase.READY }.destination)
+            withContext(Dispatchers.Main) { repository.loadPage() }
+            await(repository) { it.home != null }
+            withContext(Dispatchers.Main) { repository.openRecent() }
+            val recent = await(repository) { it.detail is Detail.Recent }.detail as Detail.Recent
+            val earlier = SongChoice(recent.key, SongSection.RECENT, 0, "first", 1)
+            assertEquals("activity:recent", earlier.resolve(recent)?.reference)
+            withContext(Dispatchers.Main) { repository.openRecent(more = true) }
+            val all = await(repository) { (it.detail as? Detail.Recent)?.page?.tracks?.size == 2 }.detail
+            assertNull(earlier.resolve(all))
+            assertEquals(listOf("first", "second"), earlier.copy(count = 2).resolve(all)?.tracks?.map { it.id })
+            val tracks = HabitQuery(HabitKind.TRACKS, HabitPeriod.YEAR)
+            withContext(Dispatchers.Main) {
+                assertTrue(repository.back())
+                repository.openHabits(tracks)
+            }
+            val habits = await(repository) { it.detail is Detail.Listening }.detail as Detail.Listening
+            val song = SongChoice(habits.key, SongSection.HABITS, 0, "first", 1)
+            assertEquals("habits:12m", song.resolve(habits)?.reference)
+            assertNull(song.copy(section = SongSection.RECENT).resolve(habits))
+            gateway.fail = OnlineFailure(OnlineFailure.Kind.NETWORK)
+            withContext(Dispatchers.Main) { repository.openHabits() }
+            assertEquals(habits, await(repository) { it.message != null }.detail)
+            gateway.fail = null
+            withContext(Dispatchers.Main) { repository.openHabits(tracks, more = true) }
+            val more = await(repository) { (it.detail as? Detail.Listening)?.page?.tracks?.size == 2 }.detail
+            assertNull(song.resolve(more))
+            assertEquals(1, song.copy(index = 1, id = "second", count = 2).resolve(more)?.index)
+            withContext(Dispatchers.Main) { repository.openHabits(tracks.copy(period = HabitPeriod.WEEK)) }
+            val changed = await(repository) { (it.detail as? Detail.Listening)?.page?.query?.period == HabitPeriod.WEEK }
+            assertNull(song.resolve(changed.detail))
+            assertEquals(1, changed.history.size)
+            withContext(Dispatchers.Main) {
+                assertTrue(repository.back())
+                assertNull(repository.state.value.detail)
+                repository.navigate(Destination.LIBRARY)
+                assertTrue(repository.back())
+                assertEquals(Destination.HOME, repository.state.value.destination)
+                assertFalse(repository.back())
+            }
+        } finally { scope.cancel() }
+    }
+    @Test fun libraryUsesServerFilterAcrossPagesAndKeepsDataOnFailure() = runBlocking {
+        val gateway = FakeGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            withContext(Dispatchers.Main) {
+                repository.navigate(Destination.LIBRARY, LibrarySection.ARTISTS)
+                repository.loadPage()
+            }
+            val first = await(repository) { it.artists != null }
+            assertEquals(2, first.artists!!.artists.size)
+            gateway.fail = OnlineFailure(OnlineFailure.Kind.NETWORK)
+            withContext(Dispatchers.Main) { repository.loadPage(filter = true) }
+            val error = await(repository) { it.message != null }
+            assertEquals(first.artists, error.artists)
+            assertFalse(error.withAlbums)
+            gateway.fail = null
+            withContext(Dispatchers.Main) { repository.loadPage(filter = true) }
+            val filtered = await(repository) { it.withAlbums }
+            assertEquals(1, filtered.artists!!.artists.size)
+            withContext(Dispatchers.Main) { repository.loadPage(more = true) }
+            val all = await(repository) { it.artists?.nextCursor == null }
+            assertEquals(listOf("main", "next"), all.artists!!.artists.map { it.id })
+            assertEquals("2" to true, gateway.artistRequests.last())
+            withContext(Dispatchers.Main) { repository.logout(true) }
+            val empty = await(repository) { it.phase == AccessPhase.LOGIN }
+            assertNull(empty.artists)
+            assertFalse(empty.withAlbums)
+        } finally { scope.cancel() }
+    }
+    @Test fun canonicalArtistKeepsDetailsWhenSongsFailAndReturnsToPreviousPage() = runBlocking {
+        val gateway = FakeGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            gateway.fail = OnlineFailure(OnlineFailure.Kind.UNAVAILABLE)
+            withContext(Dispatchers.Main) { repository.openArtist("variant") }
+            val detail = await(repository) { it.artistResults != null }.artistResults!!
+            assertEquals("preferred", detail.info.artist.id)
+            assertNotNull(detail.songError)
+            assertNull(detail.songs)
+            gateway.fail = null
+            withContext(Dispatchers.Main) { repository.moreArtistSongs() }
+            val recovered = await(repository) { it.artistResults?.songs != null }.artistResults!!
+            assertEquals("preferred", gateway.songsFor)
+            assertNull(recovered.songError)
+            withContext(Dispatchers.Main) { repository.openAlbum("album") }
+            await(repository) { it.album != null }
+            withContext(Dispatchers.Main) { repository.openArtist("another") }
+            await(repository) { it.history.size == 3 }
+            withContext(Dispatchers.Main) {
+                assertTrue(repository.back())
+                assertEquals("album", repository.state.value.album!!.id)
+                assertTrue(repository.back())
+                assertEquals(recovered, repository.state.value.artistResults)
+                assertTrue(repository.back())
+                assertFalse(repository.back())
+            }
+        } finally { scope.cancel() }
+    }
     @Test fun rejectsUnsafeCookie() = runBlocking {
         MockWebServer().use { server ->
             server.start()
@@ -198,7 +547,7 @@ class OnlineAccessTest {
             await(repository) { it.artistResults != null }
             withContext(Dispatchers.Main) { repository.openAlbum("album", "chosen") }
             assertEquals("chosen", await(repository) { it.album != null }.focusTrackId)
-            withContext(Dispatchers.Main) { repository.closeAlbum(); repository.closeResults() }
+            withContext(Dispatchers.Main) { repository.back(); repository.back() }
             assertEquals(found, repository.state.value.results)
             assertNull(repository.state.value.artistResults)
             withContext(Dispatchers.Main) { repository.openAlbum("album", "gone") }
@@ -276,6 +625,8 @@ class OnlineAccessTest {
     }
     private inner class FakeGateway : OnlineGateway {
         var sessionCalls = 0
+        val artistRequests = mutableListOf<Pair<String?, Boolean>>()
+        var songsFor: String? = null
         var fail: OnlineFailure? = null
         var gate: CompletableDeferred<Unit>? = null
         val started = CompletableDeferred<Unit>()
@@ -284,6 +635,33 @@ class OnlineAccessTest {
         }
         override suspend fun session(access: AccessRecord): SessionInfo { sessionCalls++; fail?.let { throw it }; return info() }
         override suspend fun logout(access: AccessRecord) {}
+        override suspend fun lyrics(access: AccessRecord, track: String) = Lyrics(emptyList(), false, 0, false)
+        override suspend fun lookup(access: AccessRecord, ids: List<String>) = TrackLookup(emptyMap(), emptySet())
+        override suspend fun artwork(access: AccessRecord, key: ArtworkKey, tag: String?) = ArtworkReply.Absent
+        override suspend fun stats(access: AccessRecord): LibraryStats? = null
+        override suspend fun home(access: AccessRecord) = LibraryHome(emptyList(), emptyList(), emptyList(), emptyList())
+        override suspend fun recent(access: AccessRecord, cursor: String?) =
+            SongPage(listOf(track(access, cursor ?: "first")), if (cursor == null) "second" else null)
+        override suspend fun habits(access: AccessRecord, query: HabitQuery, cursor: String?): Habits {
+            fail?.let { throw it }
+            val rows = if (query.kind == HabitKind.TRACKS)
+                listOf(Habit(track(access, cursor ?: "first"), ListeningTotals(1, 1, 61_000, 1, false, 0)))
+                else emptyList()
+            return Habits(query, null, emptyList(), emptyList(), rows, if (cursor == null) "second" else null)
+        }
+        override suspend fun genres(access: AccessRecord) = emptyList<Genre>()
+        override suspend fun genre(access: AccessRecord, name: String) = GenreDetail(name, emptyList(), emptyList())
+        override suspend fun artist(access: AccessRecord, id: String) =
+            ArtistDetail(ArtistCard(if (id == "variant") "preferred" else id, "Test", 1), 1, emptyList(), emptyList(), emptyList(), emptyList(), null, null, emptyList())
+        override suspend fun artists(access: AccessRecord, cursor: String?, withAlbums: Boolean): ArtistPage {
+            fail?.let { throw it }
+            artistRequests.add(cursor to withAlbums)
+            val main = ArtistCard("main", "Test", 1)
+            val extra = ArtistCard("guest", "Guest", 0)
+            return if (cursor == null) ArtistPage(if (withAlbums) listOf(main) else listOf(main, extra), "2", null)
+                else ArtistPage(listOf(main, ArtistCard("next", "Other", 3)), null, null)
+        }
+        override suspend fun songs(access: AccessRecord, cursor: String?) = SongPage(emptyList(), null)
         override suspend fun albums(access: AccessRecord, cursor: String?) = AlbumPage(emptyList(), null)
         override suspend fun album(access: AccessRecord, id: String) =
             RemoteAlbum(id, "Test", "Test", 1, null, listOf(track(access, "chosen")))
@@ -293,7 +671,10 @@ class OnlineAccessTest {
             gate?.let { started.complete(Unit); it.await() }
             return SearchPage(listOf(ArtistCard("artist", "Test", 1)), emptyList(), listOf(track(access, "chosen")), null)
         }
-        override suspend fun artistTracks(access: AccessRecord, id: String, cursor: String?) =
-            SearchPage(emptyList(), emptyList(), listOf(track(access, "chosen")), null)
+        override suspend fun artistTracks(access: AccessRecord, id: String, cursor: String?): SearchPage {
+            songsFor = id
+            fail?.let { throw it }
+            return SearchPage(emptyList(), emptyList(), listOf(track(access, "chosen")), null)
+        }
     }
 }

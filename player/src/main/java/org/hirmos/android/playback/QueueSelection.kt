@@ -1,0 +1,50 @@
+package org.hirmos.android.playback
+
+import android.os.Bundle
+import org.hirmos.android.online.QueueChoice
+import org.hirmos.android.online.PlaybackAnchor
+import org.hirmos.android.online.RemoteTarget
+import org.hirmos.android.network.SongChoice
+import org.hirmos.android.network.SongSection
+
+internal fun RemoteTarget.toBundle() = Bundle().apply {
+    putString("session", session)
+    putString("current", anchor.item)
+    putString("instance", anchor.instance)
+    putLong("epoch", anchor.epoch)
+    putInt("attempt", anchor.attempt)
+}
+
+internal fun Bundle.remoteTarget() = RemoteTarget(requireNotNull(getString("session")),
+    PlaybackAnchor(getString("current"), getString("instance"), getLong("epoch", -1), getInt("attempt", -1)))
+
+/** The controller passes only the tapped occurrence and its preconditions, never a queue or credentials. */
+internal fun QueueChoice.toBundle() = Bundle().apply {
+    putString("session", session)
+    putLong("queueRevision", queueRevision)
+    putString("current", current)
+    putString("instance", instance)
+    putLong("epoch", epoch)
+    putInt("attempt", attempt)
+    putString("status", status)
+    putString("item", item)
+}
+
+internal fun Bundle.queueChoice() = QueueChoice(
+    requireNotNull(getString("session")), getLong("queueRevision", -1),
+    getString("current"), getString("instance"), getLong("epoch", -1), getInt("attempt", -1),
+    requireNotNull(getString("status")), requireNotNull(getString("item")),
+)
+
+internal fun SongChoice.toBundle() = Bundle().apply {
+    putLong("page", page)
+    putString("section", section.name)
+    putInt("index", index)
+    putString("track", id)
+    putInt("count", count)
+}
+
+internal fun Bundle.songChoice() = SongChoice(
+    getLong("page", -1), SongSection.valueOf(requireNotNull(getString("section"))),
+    getInt("index", -1), requireNotNull(getString("track")), getInt("count", -1),
+)
