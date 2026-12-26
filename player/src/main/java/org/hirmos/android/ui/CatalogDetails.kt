@@ -51,13 +51,13 @@ private fun DetailHeading(label: String, title: String, artwork: ArtworkRef?, ar
 }
 
 @Composable
-private fun GenreLabels(genres: List<String>, links: Map<String, String> = emptyMap(), actions: CatalogActions? = null) {
+private fun GenreLabels(genres: List<String>, actions: CatalogActions, links: Map<String, String>? = null) {
     if (genres.isEmpty()) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         genres.forEach { name ->
-            val reference = links[name]
-            val action = if (reference == null || actions == null) Modifier else Modifier
-                .clickable(enabled = actions.enabled, onClickLabel = "Abrir género") { actions.repository.openArtistGenre(reference) }
+            val reference = if (links == null) name else links[name]
+            val action = if (reference.isNullOrBlank()) Modifier else Modifier
+                .clickable(enabled = actions.enabled, onClickLabel = "Abrir género") { actions.repository.openDetailGenre(reference) }
                 .heightIn(min = 48.dp).wrapContentHeight()
             Text(name, color = Amber, fontSize = 11.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium,
                 modifier = action.background(Amber.copy(alpha = .09f), RoundedCornerShape(24.dp)).padding(horizontal = 9.dp, vertical = 3.dp))
@@ -112,13 +112,19 @@ internal fun LazyListScope.albumDetail(detail: Detail.Album, actions: CatalogAct
     val album = detail.album
     item {
         DetailHeading("ÁLBUM", album.name, album.cover, false) {
-            val link = if (album.artistId != null) Modifier.clickable(enabled = actions.enabled, onClickLabel = "Abrir artista") {
-                actions.repository.openArtist(album.artistId)
-            }.heightIn(min = 48.dp).wrapContentHeight() else Modifier
+            val link = Modifier.musicLink(MusicEntity.ARTIST, album.artistId).heightIn(min = 48.dp).wrapContentHeight()
             Text(album.artist, modifier = link, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            Text(listOfNotNull(album.year?.toString(), songCount(album.songCount)).joinToString(" · "),
-                color = Muted, fontSize = 13.sp, lineHeight = 18.sp)
-            GenreLabels(album.genres)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                album.year?.takeIf { it in 1..9999 }?.let { year ->
+                    Text(year.toString(), color = Muted, fontSize = 13.sp, lineHeight = 18.sp,
+                        modifier = Modifier.clickable(enabled = actions.enabled, onClickLabel = "Ver álbumes de $year") {
+                            actions.repository.openAlbumYear()
+                        }.heightIn(min = 32.dp).wrapContentHeight())
+                    Text(" · ", color = Muted, fontSize = 13.sp)
+                }
+                Text(songCount(album.songCount), color = Muted, fontSize = 13.sp, lineHeight = 18.sp)
+            }
+            GenreLabels(album.genres, actions)
         }
         AlbumButtons(album, actions)
         AlbumDownload(album)
@@ -139,7 +145,7 @@ internal fun LazyListScope.artistDetail(detail: Detail.Artist, actions: CatalogA
         DetailHeading("ARTISTA", artist.name, artist.cover, true) {
             Text(listOfNotNull(albumCount(artist.albumCount), info.songCount?.let(::songCount)).joinToString(" · "),
                 fontSize = 13.sp, lineHeight = 18.sp, color = Muted)
-            GenreLabels(info.genres, info.genreLinks, actions)
+            GenreLabels(info.genres, actions, info.genreLinks)
         }
     }
     if (info.popular.isNotEmpty()) {

@@ -9,6 +9,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -41,8 +42,9 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
     }
     LaunchedEffect(state.message) { if (state.message != null) list.scrollToItem(0) }
     val actions = remember(available, playing, controls, repository) { CatalogActions(repository, available, playing, controls) }
+    val downloads = rememberSaveableStateHolder()
     if (saved) {
-        DownloadScreen(modifier)
+        downloads.SaveableStateProvider("downloads") { DownloadScreen(modifier) }
         return
     }
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
@@ -67,6 +69,14 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
                 is Detail.Artist -> artistDetail(detail, actions, columns, details.last().second)
                 is Detail.Recent -> recentPage(detail, actions)
                 is Detail.Listening -> habitsPage(detail, actions, columns)
+                is Detail.Year -> {
+                    item { CatalogTitle("BIBLIOTECA", "Álbumes de " + detail.year) }
+                    if (detail.page.albums.isEmpty()) item { Text("No hay álbumes de este año.", color = Muted) }
+                    albumGrid(detail.page.albums, actions, columns)
+                    if (detail.page.nextCursor != null) item {
+                        MoreButton("Cargar más álbumes", actions.enabled) { repository.openAlbumYear(more = true) }
+                    }
+                }
                 is Detail.Style -> {
                     item { CatalogTitle("GÉNERO", detail.genre.name) }
                     if (detail.genre.albums.isNotEmpty()) {

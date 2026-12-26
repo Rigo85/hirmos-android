@@ -117,16 +117,13 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
                     actions.repository.openAlbum(album, track.id)
                 }
             }
-            Column(Modifier.weight(1f).then(link).heightIn(min = 52.dp).padding(end = 6.dp, top = 5.dp, bottom = 5.dp),
+            Column(Modifier.weight(1f).heightIn(min = 52.dp).padding(end = 6.dp, top = 5.dp, bottom = 5.dp),
                 verticalArrangement = Arrangement.Center) {
                 Text(track.title, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().then(link).heightIn(min = 24.dp).wrapContentHeight(),
                     fontSize = 15.sp, lineHeight = 20.sp, color = if (current || focused) Amber else TextColor)
-                val caption = when {
-                    onAlbum -> track.artist + if (wideText) " · " + time(track.durationMs) else ""
-                    else -> listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · ")
-                }
-                Text(caption, color = Muted, fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (!onAlbum && wideText) Text(time(track.durationMs), color = Muted, fontSize = 12.sp)
+                TrackLinks(track, showAlbum = !onAlbum)
+                if (wideText) Text(time(track.durationMs), color = Muted, fontSize = 12.sp)
                 metrics?.getOrNull(index)?.let { Text(it.summary(), color = Amber, fontSize = 12.sp, lineHeight = 17.sp) }
                 track.versionLabel?.let { Text(it, color = Amber, fontSize = 12.sp) }
             }
@@ -138,22 +135,22 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
 }
 
 internal fun LazyListScope.albumGrid(albums: List<RemoteAlbum>, actions: CatalogActions, columns: Int,
-    prefix: String = "albums", showFacts: Boolean = true, artistLinks: Boolean = false) {
+    prefix: String = "albums", showFacts: Boolean = true) {
     grid(albums, columns, prefix) { album ->
-        Column(Modifier.fillMaxWidth().clickable(enabled = actions.enabled, onClickLabel = "Abrir álbum") {
+        val open = Modifier.clickable(enabled = actions.enabled, onClickLabel = "Abrir álbum") {
             actions.repository.openAlbum(album.id)
-        }.padding(bottom = 8.dp)) {
-            CatalogArtwork(album.cover, album.name, Modifier.fillMaxWidth().aspectRatio(1f))
-            Text(album.name, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.Bold, maxLines = 2,
-                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 9.dp))
-            val artist = album.artistId
-            val link = if (artistLinks && artist != null) Modifier.clickable(enabled = actions.enabled, onClickLabel = "Abrir artista") {
-                actions.repository.openArtist(artist)
-            } else Modifier
+        }
+        Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+            Column(Modifier.fillMaxWidth().then(open)) {
+                CatalogArtwork(album.cover, album.name, Modifier.fillMaxWidth().aspectRatio(1f))
+                Text(album.name, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.Bold, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 9.dp))
+            }
             Text(album.artist, color = Muted, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, modifier = link)
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.musicLink(MusicEntity.ARTIST, album.artistId).heightIn(min = 28.dp).wrapContentHeight())
             if (showFacts) Text(listOfNotNull(album.year?.toString(), songCount(album.songCount)).joinToString(" · "), color = Muted,
-                fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = open)
         }
     }
 }

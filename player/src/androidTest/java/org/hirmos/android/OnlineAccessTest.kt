@@ -7,6 +7,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
+import mockwebserver3.SocketEffect
 import org.hirmos.android.data.*
 import org.hirmos.android.network.*
 import org.hirmos.android.online.SessionArtwork
@@ -18,7 +20,9 @@ import org.junit.runner.RunWith
 import java.io.File
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class OnlineAccessTest {
@@ -160,6 +164,34 @@ class OnlineAccessTest {
             server.enqueue(reply(200, "<html>wrong server</html>").build())
             assertEquals(OnlineFailure.Kind.RESPONSE, failure { http.session(access) }.kind)
             assertEquals(6, server.requestCount)
+        }
+    }
+    @Test fun sessionReturnsAfterTwoPooledConnectionsExpiredTogether() = runBlocking {
+        MockWebServer().use { server ->
+            // Simulate concurrent catalogue reads. Both replies are valid, but the
+            // server closes both HTTP/1.1 connections without a Connection header.
+            val simultaneous = CountDownLatch(2)
+            val received = AtomicInteger()
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val response = reply(200, json())
+                    if (received.incrementAndGet() <= 2) {
+                        simultaneous.countDown()
+                        if (!simultaneous.await(3, TimeUnit.SECONDS)) return reply(409).build()
+                        response.onResponseEnd(SocketEffect.CloseSocket())
+                    }
+                    return response.build()
+                }
+            }
+            server.start()
+            val http = HirmosHttp(true)
+            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val access = AccessRecord(origin.origin, info(), "hirmos_session=${"b".repeat(43)}; Path=/; HttpOnly; Max-Age=86400")
+            List(2) { async { http.session(access) } }.awaitAll().forEach { assertEquals(account, it.account) }
+            assertEquals(account, http.session(access).account)
+            assertEquals(3, server.requestCount)
+            val requests = List(3) { server.takeRequest(2, TimeUnit.SECONDS)!! }
+            assertEquals(3, requests.map { it.connectionIndex }.distinct().size)
         }
     }
     @Test fun redirectCannotLeakSessionAndCancellationDoesNotRetry() = runBlocking {
@@ -452,6 +484,80 @@ class OnlineAccessTest {
             assertFalse(empty.withAlbums)
         } finally { scope.cancel() }
     }
+    @Test fun albumLinksValidateGenreAndKeepTheYearWhilePagingAndGoingBack() = runBlocking {
+        val gateway = FakeGateway()
+        gateway.savedAlbum = RemoteAlbum("record", "Record", "Band", 1, 2001, genres = listOf("Jazz"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            withContext(Dispatchers.Main) { repository.openAlbum("record") }
+            val album = await(repository) { it.album != null }.detail
+            withContext(Dispatchers.Main) {
+                repository.openDetailGenre("Unrelated")
+                assertEquals(album, repository.state.value.detail)
+                repository.openDetailGenre("Jazz")
+            }
+            val genre = await(repository) { it.detail is Detail.Style }.detail as Detail.Style
+            assertEquals("Jazz", genre.genre.name)
+            withContext(Dispatchers.Main) {
+                assertTrue(repository.back())
+                repository.openAlbumYear()
+            }
+            val first = await(repository) { it.detail is Detail.Year }.detail as Detail.Year
+            assertEquals(2001, first.year)
+            assertEquals("next", first.page.nextCursor)
+            withContext(Dispatchers.Main) { repository.openAlbumYear(more = true) }
+            val result = await(repository) { (it.detail as? Detail.Year)?.page?.albums?.size == 2 }
+            val page = result.detail as Detail.Year
+            assertEquals(listOf("record", "second"), page.page.albums.map { it.id })
+            assertEquals(first.key, page.key)
+            assertTrue(result.albums.isEmpty())
+            assertEquals(listOf(null to 2001, "next" to 2001), gateway.years)
+            withContext(Dispatchers.Main) {
+                repository.openAlbumYear(more = true)
+                assertTrue(repository.back())
+                assertEquals(album, repository.state.value.detail)
+            }
+            assertEquals(2, gateway.years.size)
+        } finally { scope.cancel() }
+    }
+    @Test fun savedAlbumFollowsItsOwnCreditOrShowsTheCurrentAlbum() = runBlocking {
+        val gateway = FakeGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            val guest = RemoteTrack("one", "Song", "Guest", 1000, "Record", "album", artistId = "guest")
+            val album = RemoteAlbum("album", "Record", "Band", 1, null, listOf(guest), artistId = "variant")
+            gateway.savedAlbum = album
+            withContext(Dispatchers.Main) { repository.openAlbumArtist("album", "Band") }
+            val result = await(repository) { it.artistResults != null }
+            assertEquals("preferred", result.artistResults!!.info.artist.id)
+            assertEquals("preferred", gateway.songsFor)
+            assertEquals(1, result.history.size)
+            gateway.songsFor = null
+            for (updated in listOf(album.copy(artistId = null), album.copy(artist = "New credit"))) {
+                gateway.savedAlbum = updated
+                withContext(Dispatchers.Main) {
+                    assertTrue(repository.back())
+                    repository.openAlbumArtist("album", "Band")
+                }
+                val fallback = await(repository) { it.message != null }
+                assertEquals(updated, fallback.album)
+                assertNull(gateway.songsFor)
+            }
+            gateway.savedAlbum = album.copy(id = "unrelated")
+            withContext(Dispatchers.Main) {
+                assertTrue(repository.back())
+                repository.openAlbumArtist("album", "Band")
+            }
+            assertNull(await(repository) { it.message != null }.detail)
+            assertNull(gateway.songsFor)
+        } finally { scope.cancel() }
+    }
     @Test fun canonicalArtistKeepsDetailsWhenSongsFailAndReturnsToPreviousPage() = runBlocking {
         val gateway = FakeGateway()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -627,6 +733,8 @@ class OnlineAccessTest {
         var sessionCalls = 0
         val artistRequests = mutableListOf<Pair<String?, Boolean>>()
         var songsFor: String? = null
+        var savedAlbum: RemoteAlbum? = null
+        val years = mutableListOf<Pair<String?, Int>>()
         var fail: OnlineFailure? = null
         var gate: CompletableDeferred<Unit>? = null
         val started = CompletableDeferred<Unit>()
@@ -662,9 +770,15 @@ class OnlineAccessTest {
                 else ArtistPage(listOf(main, ArtistCard("next", "Other", 3)), null, null)
         }
         override suspend fun songs(access: AccessRecord, cursor: String?) = SongPage(emptyList(), null)
-        override suspend fun albums(access: AccessRecord, cursor: String?) = AlbumPage(emptyList(), null)
+        override suspend fun albums(access: AccessRecord, cursor: String?, year: Int?): AlbumPage {
+            if (year == null) return AlbumPage(emptyList(), null)
+            years.add(cursor to year)
+            val album = requireNotNull(savedAlbum)
+            return if (cursor == null) AlbumPage(listOf(album), "next")
+            else AlbumPage(listOf(album, album.copy(id = "second")), null)
+        }
         override suspend fun album(access: AccessRecord, id: String) =
-            RemoteAlbum(id, "Test", "Test", 1, null, listOf(track(access, "chosen")))
+            savedAlbum ?: RemoteAlbum(id, "Test", "Test", 1, null, listOf(track(access, "chosen")))
         override suspend fun track(access: AccessRecord, id: String) = RemoteTrack(id, "Test", "Test", 1000, "Test", "album")
         override suspend fun search(access: AccessRecord, term: String, cursor: String?): SearchPage {
             fail?.let { throw it }

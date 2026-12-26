@@ -100,13 +100,14 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, 
         Column {
             HorizontalDivider(color = Line)
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                CatalogArtwork(track?.cover, track?.title ?: "Hirmos", Modifier.size(48.dp).clickable(onClickLabel = "Abrir reproductor") { show(ListeningPanel.PLAYER) }, pixels = 128)
+                val expand = Modifier.clickable(onClickLabel = "Abrir reproductor") { show(ListeningPanel.PLAYER) }
+                CatalogArtwork(track?.cover, track?.title ?: "Hirmos", Modifier.size(48.dp).then(expand), pixels = 128)
                 Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f).clickable(onClickLabel = "Abrir reproductor") { show(ListeningPanel.PLAYER) }
-                    .heightIn(min = 48.dp).wrapContentHeight().padding(end = 8.dp)) {
+                Column(Modifier.weight(1f).heightIn(min = 48.dp).wrapContentHeight().padding(end = 8.dp)) {
                     Text(track?.title ?: if (selected) "Tu reproducción online" else "Elige una canción",
-                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (track != null) Text(track.artist, color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().then(expand).heightIn(min = 24.dp).wrapContentHeight())
+                    if (track != null) TrackLinks(track, CreditLayout.BAR)
                     Text((if (selected || !state.connected) status else "Hirmos") + if (atEnd && remote && state.connected) " · Fin de la cola" else "",
                         color = Muted, fontSize = 11.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -127,7 +128,7 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, 
                 CatalogArtwork(track.cover, track.title, Modifier.size(40.dp), pixels = 128)
                 Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
                     Text(track.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, fontSize = 13.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TrackLinks(track, CreditLayout.BAR)
                 }
                 if (state.hasPlayer) PlayButton(playButton, toggle, Modifier.size(48.dp))
             }
@@ -166,8 +167,7 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, 
                                 Text(status, color = Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                 Text(track?.title ?: "Tu reproducción online", fontSize = 23.sp, lineHeight = 27.sp,
                                     fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp))
-                                if (track != null) Text(listOf(track.artist, track.album).filter { it.isNotBlank() }
-                                    .joinToString(" · "), color = Muted, fontSize = 14.sp, lineHeight = 19.sp)
+                                if (track != null) TrackLinks(track, CreditLayout.PLAYER)
                             }
                             if (track != null) key(snapshot.anchor) {
                                 SeekControl(PlaybackUiState(positionMs = state.positionMs.coerceAtMost(track.durationMs),

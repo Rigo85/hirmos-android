@@ -87,7 +87,8 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     val owner = remember(state.server, account.id) { ownerKey(state.server, account.id) }
     val overview by downloads.overview.collectAsStateWithLifecycle(Downloads())
     val local = overview.takeIf { it.owner == owner } ?: Downloads(owner, busy = true)
-    var saved by rememberSaveable { mutableStateOf(false) }
+    var saved by rememberSaveable(owner) { mutableStateOf(false) }
+    var downloadsParent by rememberSaveable(owner) { mutableStateOf<Long?>(null) }
     var focusSearch by remember { mutableStateOf(false) }
     LaunchedEffect(saved, focusSearch) {
         if (!saved && focusSearch) {
@@ -103,7 +104,22 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     }
     val downloadActions = DownloadActions(downloads, owner, local, showSaved)
     val available = !state.busy && remaining == 0L
-    val goBack = { focus.clearFocus(); if (saved) saved = false else if (!repository.back()) back() }
+    val goBack = {
+        focus.clearFocus()
+        when {
+            saved -> saved = false
+            state.busy -> Unit
+            else -> {
+                // Downloads overlays the catalogue. Restore it on the way back from a linked detail.
+                val parent = downloadsParent
+                if (parent != (state.detail?.key ?: 0L) && !repository.back()) back()
+                if (parent == (repository.state.value.detail?.key ?: 0L)) {
+                    downloadsParent = null
+                    saved = true
+                }
+            }
+        }
+    }
     BackHandler(onBack = goBack)
     LaunchedEffect(state.destination, state.section, state.loaded, state.busy, state.message, available) {
         if (available && !state.loaded && state.detail == null && state.message == null) repository.loadPage()
@@ -111,6 +127,28 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     val stats by produceState<LibraryStats?>(null, state.catalogRevision) { value = repository.stats() }
     var panel by rememberSaveable { mutableStateOf<ListeningPanel?>(null) }
     LaunchedEffect(playback.active) { if (!playback.active) panel = null }
+    val navigation = remember(repository, owner, available, keyboard, focus) {
+        fun showCatalog() {
+            panel = null
+            focusSearch = false
+            focus.clearFocus()
+            keyboard?.hide()
+            if (saved) {
+                downloadsParent = repository.state.value.detail?.key ?: 0L
+                saved = false
+            }
+        }
+        MusicNavigation(available, openAlbumArtist = { id, credit ->
+            showCatalog()
+            repository.openAlbumArtist(id, credit)
+        }) { entity, id ->
+            showCatalog()
+            when (entity) {
+                MusicEntity.ARTIST -> repository.openArtist(id)
+                MusicEntity.ALBUM -> repository.openAlbum(id)
+            }
+        }
+    }
     val now = playback.snapshot
     val localTrack = playback.track?.takeIf { it.id == now?.track }
     // Home and the player share a single read. Previewing a remote selection cannot claim or preload.
@@ -132,13 +170,14 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     val playing = CatalogPlayback(now?.track, now?.status == "playing", playback.connected && !playback.controlsBusy,
         localTrack ?: preview, playback.ownsAudio, playback.hasPlayer, playback.canToggle)
     CompositionLocalProvider(LocalArtwork provides art, LocalCatalogRevision provides state.catalogRevision,
-        LocalDownloads provides downloadActions) {
+        LocalDownloads provides downloadActions, LocalMusicNavigation provides navigation) {
         Scaffold(containerColor = Background, topBar = {
             Column(Modifier.fillMaxWidth().statusBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
                 Row(Modifier.fillMaxWidth().padding(start = 2.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Box {
-                        val canReturn = saved || state.detail != null || state.destination == Destination.SEARCH && state.results != null
+                        val canReturn = saved || downloadsParent != null || state.detail != null ||
+                            state.destination == Destination.SEARCH && state.results != null
                         IconButton(modifier = Modifier.focusRequester(headerButton),
                             onClick = { if (canReturn) goBack() else menu = true }) {
                             if (canReturn) Icon(Back, "Volver", tint = TextColor)
@@ -165,6 +204,7 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                         TextButton(onClick = { model.enterLocal(owner) }) { Text("Sin conexión") }
                         TextButton(enabled = !local.busy && !local.scheduled, onClick = downloads::verify) { Text("Verificar") }
                     } else LibrarySearch(query, field, available) {
+                        downloadsParent = null
                         if (query.text.toString() != it) query.setTextAndPlaceCursorAtEnd(it)
                         submitted++
                         repository.search(it)
@@ -185,6 +225,7 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                     fun open(destination: Destination) {
                         focus.clearFocus()
                         saved = false
+                        downloadsParent = null
                         repository.navigate(destination)
                         focusSearch = destination == Destination.SEARCH
                     }

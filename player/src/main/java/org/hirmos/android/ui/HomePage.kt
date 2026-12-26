@@ -65,10 +65,10 @@ internal fun LazyListScope.homePage(state: OnlineState, actions: CatalogActions,
             actions.repository.navigate(Destination.LIBRARY, LibrarySection.ALBUMS)
         }
     }
-    albumGrid(home.added, actions, columns, "new", artistLinks = true)
+    albumGrid(home.added, actions, columns, "new")
     if (home.rediscover.isNotEmpty()) {
         item(key = "again-title") { HomeTitle("OTRA VUELTA", "Redescubre tu biblioteca") }
-        albumGrid(home.rediscover, actions, columns, "rediscover", showFacts = false, artistLinks = true)
+        albumGrid(home.rediscover, actions, columns, "rediscover", showFacts = false)
     } else if (home.added.isEmpty()) {
         item { Text("Todavía no hay álbumes disponibles.", color = Muted) }
     }
@@ -128,7 +128,7 @@ private fun NowCard(track: RemoteTrack, actions: CatalogActions) {
                     if (wide) Eyebrow("CONTINÚA DONDE ESTABAS")
                     Text(track.title, fontWeight = FontWeight.Bold, fontSize = if (wide) 28.sp else 19.sp,
                         lineHeight = if (wide) 32.sp else 22.sp, letterSpacing = (-.6).sp)
-                    TrackLinks(track, actions, wide)
+                    TrackLinks(track, if (wide) CreditLayout.HOME else CreditLayout.LIST)
                     if (!compact || !state.ownsAudio) {
                         Row(Modifier.padding(top = if (wide) 16.dp else 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -154,24 +154,6 @@ private fun ContinueButton(actions: CatalogActions) {
         Box(Modifier.size(36.dp).background(Color(0xfff1bb68).copy(alpha = if (enabled) 1f else .35f),
             RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
             Icon(if (playing) PauseIcon else PlayIcon, if (playing) "Pausar" else "Reproducir", tint = Background)
-        }
-    }
-}
-
-@Composable
-private fun TrackLinks(track: RemoteTrack, actions: CatalogActions, wide: Boolean = false, stacked: Boolean = false) {
-    val size = if (wide) 14.sp else 12.sp
-    val line = if (stacked) Modifier.fillMaxWidth().heightIn(min = 24.dp).wrapContentHeight() else Modifier
-    FlowRow(Modifier.padding(top = if (stacked) 0.dp else 5.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-        val artist = track.artistId
-        val album = track.albumId
-        Text(track.artist, color = Muted, fontSize = size, lineHeight = 17.sp, maxLines = 2,
-            overflow = TextOverflow.Ellipsis, modifier = if (artist == null) line else
-                line.clickable(enabled = actions.enabled, onClickLabel = "Abrir artista") { actions.repository.openArtist(artist) })
-        if (track.album.isNotBlank()) {
-            Text(if (stacked) track.album else "· " + track.album, color = Muted, fontSize = size, lineHeight = 17.sp, maxLines = 2,
-                overflow = TextOverflow.Ellipsis, modifier = if (album == null) line else
-                    line.clickable(enabled = actions.enabled, onClickLabel = "Abrir álbum") { actions.repository.openAlbum(album) })
         }
     }
 }
@@ -212,7 +194,7 @@ private fun RecentCard(track: RemoteTrack, actions: CatalogActions) {
                         overflow = TextOverflow.Ellipsis, color = if (current) Amber else TextColor,
                         modifier = Modifier.fillMaxWidth().clickable(enabled = actions.playback.canPlay, onClick = play)
                             .heightIn(min = 44.dp))
-                    TrackLinks(track, actions, stacked = true)
+                    TrackLinks(track, CreditLayout.STACKED)
                 }
             }
             if (track.durationMs > 0) Text(time(track.durationMs), color = Muted, fontSize = 12.sp,

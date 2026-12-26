@@ -29,6 +29,10 @@ class OnlineApiIntegrationTest {
             assertTrue(page.albums.isNotEmpty())
             val album = http.album(access, page.albums.first().id)
             assertTrue(album.tracks.isNotEmpty())
+            album.year?.takeIf { it in 1..9999 }?.let { year ->
+                val filtered = http.albums(access, null, year)
+                assertTrue(filtered.albums.isNotEmpty() && filtered.albums.all { it.year == year })
+            }
             assertEquals(album.songCount, album.tracks.size)
             assertTrue(requireNotNull(http.stats(access)).tracks >= album.songCount)
             assertTrue(http.home(access).added.isNotEmpty())

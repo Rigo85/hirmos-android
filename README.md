@@ -24,9 +24,15 @@ discografía y artistas relacionados cuando el servidor los proporciona.
 - Pulsa ▶ en **Populares**, en las canciones de un artista o en un género
   para reproducir las pistas cargadas en el orden de esa lista. En un
   álbum puedes reproducir en orden o elegir **Aleatorio**.
-- Toca la barra inferior para ampliar el reproductor. **Cola** distingue las
-  apariciones de una canción repetida. **Letras** sigue la pista actual y
-  permite saltar a las líneas sincronizadas en el reproductor activo.
+- Toca el título o la portada en la barra inferior para ampliar el reproductor.
+  Toca el nombre del artista o del álbum para abrir su ficha. Desde la ficha
+  del álbum puedes descargarlo sin interrumpir la reproducción. Toca el año
+  para ver otros discos de ese año o un género para explorar su música.
+- **Cola** distingue las apariciones de una canción repetida. Toca un título
+  para escucharlo o un crédito para consultar su ficha sin cambiar de pista.
+  **Letras** sigue la pista actual y permite saltar a las líneas sincronizadas.
+- En **Descargas**, toca la flecha para ver las pistas de una transferencia.
+  El título del álbum y el nombre del artista abren las fichas del catálogo.
 
 Las imágenes se cargan desde Hirmos y se mantienen en una caché acotada en
 memoria por sesión. La ficha indica el origen de las traducciones automáticas.
@@ -185,6 +191,8 @@ Puedes detener esta tarea y seguir escuchando la música guardada.
    usa una cola local. Si estaba sonando el escritorio, seguirá sonando allí.
 2. Puedes cambiar de canción, repetir, consultar la cola y ajustar las
    letras sincronizadas guardadas. El ajuste se conserva en el teléfono.
+   Los enlaces de artista y álbum muestran las canciones que tienes
+   descargadas. **Volver** recupera la vista y el filtro anteriores.
    Si cierras la aplicación, al abrirla de nuevo podrás reanudar desde
    el último punto guardado, en pausa.
 3. Pulsa **Volver a online** para comprobar el acceso y enviar los tramos

@@ -88,7 +88,8 @@ internal fun LazyListScope.habitsPage(detail: Detail.Listening, actions: Catalog
     when (query.kind) {
         HabitKind.ARTISTS -> grid(page.artists, cardColumns, "habitsArtists") { ArtistHabit(it, actions, detail = true) }
         HabitKind.ALBUMS -> grid(page.albums, cardColumns, "habitsAlbums") { (album, totals) ->
-            HabitCard(album.name, album.cover, album.artist, totals.summary(), artist = false, enabled = actions.enabled) {
+            HabitCard(album.name, album.cover, album.artist, totals.summary(), artist = false, enabled = actions.enabled,
+                artistId = album.artistId) {
                 actions.repository.openAlbum(album.id)
             }
         }
@@ -111,16 +112,19 @@ internal fun ArtistHabit(habit: Habit<ArtistCard>, actions: CatalogActions, deta
 
 @Composable
 private fun HabitCard(name: String, cover: ArtworkRef?, subtitle: String, note: String, artist: Boolean,
-    enabled: Boolean, onClick: () -> Unit) {
+    enabled: Boolean, artistId: String? = null, onClick: () -> Unit) {
     Surface(shape = RoundedCornerShape(13.dp), border = BorderStroke(1.dp, Line), color = Color.White.copy(alpha = .018f)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 88.dp).clickable(enabled = enabled, onClick = onClick).padding(10.dp),
+        val open = Modifier.clickable(enabled = enabled, onClick = onClick)
+        Row(Modifier.fillMaxWidth().heightIn(min = 88.dp).then(if (artist) open else Modifier).padding(10.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-            CatalogArtwork(cover, name, Modifier.size(68.dp), artist = artist)
+            val albumLink = if (artist) Modifier else open
+            CatalogArtwork(cover, name, Modifier.size(68.dp).then(albumLink), artist = artist)
             Column(Modifier.weight(1f)) {
                 Text(name, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    fontSize = 14.sp, lineHeight = 18.sp)
-                Text(subtitle, color = Muted, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 5.dp))
-                Text(note, color = Muted, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(top = 3.dp))
+                    fontSize = 14.sp, lineHeight = 18.sp, modifier = Modifier.fillMaxWidth().then(albumLink))
+                Text(subtitle, color = Muted, fontSize = 12.sp, lineHeight = 16.sp,
+                    modifier = Modifier.musicLink(MusicEntity.ARTIST, artistId).heightIn(min = 24.dp).wrapContentHeight())
+                Text(note, color = Muted, fontSize = 11.sp, lineHeight = 15.sp, modifier = albumLink.padding(top = 3.dp))
             }
         }
     }

@@ -15,6 +15,7 @@ sealed interface Detail {
     data class Artist(override val key: Long, val info: ArtistDetail, val songs: SongPage?,
         val songError: String? = null) : Detail
     data class Style(override val key: Long, val genre: GenreDetail) : Detail
+    data class Year(override val key: Long, val year: Int, val page: AlbumPage) : Detail
     data class Recent(override val key: Long, val page: SongPage) : Detail
     data class Listening(override val key: Long, val page: Habits) : Detail
 }
@@ -276,8 +277,27 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
                 else state.value.copy(history = state.value.history.dropLast(1) + detail)
         }
     }
-    fun openArtistGenre(reference: String) {
-        if (state.value.artistResults?.info?.genreLinks?.containsValue(reference) == true) fetchGenre(reference)
+    fun openDetailGenre(reference: String) {
+        val current = state.value
+        if (reference.isNotBlank() && (current.artistResults?.info?.genreLinks?.containsValue(reference) == true ||
+                current.album?.genres?.contains(reference) == true)) fetchGenre(reference)
+    }
+    fun openAlbumYear(more: Boolean = false) {
+        if (!ready()) return
+        val previous = state.value.detail as? Detail.Year
+        val year = if (more) previous?.year ?: return else state.value.album?.year ?: return
+        if (year !in 1..9999) return
+        val cursor = if (more) previous?.page?.nextCursor ?: return else null
+        submit {
+            val page = gateway.albums(requireNotNull(credential.value), cursor, year)
+            currentCoroutineContext().ensureActive()
+            validateCursor(cursor, page.nextCursor)
+            if (page.albums.any { it.year != year }) throw OnlineFailure(OnlineFailure.Kind.RESPONSE)
+            val albums = (previous?.page?.albums.orEmpty() + page.albums).distinctBy { it.id }
+            val detail = Detail.Year(previous?.key ?: generation, year, AlbumPage(albums, page.nextCursor))
+            mutable.value = if (previous == null) state.value.push(detail)
+                else state.value.copy(history = state.value.history.dropLast(1) + detail)
+        }
     }
     private fun fetchGenre(name: String) {
         if (!ready()) return
@@ -290,16 +310,16 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     fun openArtist(artist: ArtistCard) = openArtist(artist.id)
     fun openArtist(id: String) {
         if (!ready()) return
-        submit {
-            val access = requireNotNull(credential.value)
-            val artist = gateway.artist(access, id)
-            currentCoroutineContext().ensureActive()
-            // Use the canonical reference chosen by Hirmos, even if we came from a variant.
-            val detail = Detail.Artist(generation, artist, null)
-            val result = loadArtistSongs(access, detail)
-            currentCoroutineContext().ensureActive()
-            mutable.value = state.value.push(result)
-        }
+        submit { showArtist(requireNotNull(credential.value), id) }
+    }
+    private suspend fun showArtist(access: AccessRecord, id: String) {
+        val artist = gateway.artist(access, id)
+        currentCoroutineContext().ensureActive()
+        // Use the canonical reference chosen by Hirmos, even if we came from a variant.
+        val detail = Detail.Artist(generation, artist, null)
+        val result = loadArtistSongs(access, detail)
+        currentCoroutineContext().ensureActive()
+        mutable.value = state.value.push(result)
     }
     private suspend fun loadArtistSongs(access: AccessRecord, artist: Detail.Artist): Detail.Artist {
         val cursor = artist.songs?.nextCursor
@@ -337,16 +357,32 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
             mutable.value = mutable.value.copy(results = LibraryResults(term, previous?.append(page) ?: page))
         }
     }
-    fun openAlbum(id: String, focusTrackId: String? = null) {
+    fun openAlbum(id: String, focusTrackId: String? = null) = readAlbum(id, focusTrackId, null)
+
+    // Saved album headers have an album ID and display credit, but no album artist ID.
+    // Resolve that reference only on tap. The first track may belong to a guest.
+    internal fun openAlbumArtist(id: String, credit: String) = readAlbum(id, null, credit)
+
+    private fun readAlbum(id: String, focusTrackId: String?, credit: String?) {
         if (state.value.phase != AccessPhase.READY || state.value.retryAt > now()) return
         submit {
-            val album = gateway.album(requireNotNull(record), id)
+            val access = requireNotNull(record)
+            val album = gateway.album(access, id)
             currentCoroutineContext().ensureActive()
             if (album.id != id || (focusTrackId != null && album.startIndex(focusTrackId) == null)) {
                 mutable.value = mutable.value.copy(message = "El álbum cambió. Actualiza los resultados para volver a elegir.")
                 return@submit
             }
-            mutable.value = state.value.push(Detail.Album(generation, album, focusTrackId))
+            if (credit != null && credit.isNotBlank() && credit == album.artist && !album.artistId.isNullOrBlank()) {
+                showArtist(access, album.artistId)
+                return@submit
+            }
+            val note = when {
+                credit == null -> null
+                credit != album.artist -> "Cambió el artista del álbum. Revisa los créditos actuales."
+                else -> "Este álbum no tiene un artista vinculado."
+            }
+            mutable.value = state.value.push(Detail.Album(generation, album, focusTrackId)).copy(message = note)
         }
     }
 

@@ -95,18 +95,22 @@ internal fun QueuePanel(snapshot: PlaybackSnapshot?, repository: OnlineRepositor
                     }
                     Row(Modifier.fillMaxWidth().heightIn(min = 60.dp)
                         .background(if (active) MaterialTheme.colorScheme.primaryContainer else SurfaceColor, RoundedCornerShape(8.dp))
-                        .then(choice).padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text((start + i + 1).toString(), color = if (active) Amber else Muted, fontSize = 12.sp)
-                        if (!compact && track != null) CatalogArtwork(track.cover, label, Modifier.size(40.dp), pixels = 128)
+                        Row(choice.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text((start + i + 1).toString(), color = if (active) Amber else Muted, fontSize = 12.sp)
+                            if (!compact && track != null) CatalogArtwork(track.cover, label, Modifier.size(40.dp), pixels = 128)
+                        }
                         Column(Modifier.weight(1f)) {
                             if (active) Eyebrow("ACTUAL")
                             Text(label, fontWeight = FontWeight.SemiBold, color = if (active) Amber else TextColor,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 20.sp)
-                            if (track != null) Text(listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "),
-                                fontSize = 12.sp, lineHeight = 17.sp, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 20.sp,
+                                modifier = Modifier.fillMaxWidth().then(choice).heightIn(min = 26.dp).wrapContentHeight())
+                            if (track != null) TrackLinks(track)
                         }
-                        if (track != null && !compact) Text(time(track.durationMs), color = Muted, fontSize = 12.sp)
+                        if (track != null && !compact) Text(time(track.durationMs), color = Muted, fontSize = 12.sp,
+                            modifier = choice.heightIn(min = 48.dp).wrapContentHeight())
                     }
                 }
             }

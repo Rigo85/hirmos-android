@@ -38,7 +38,7 @@ interface OnlineGateway {
     suspend fun songs(access: AccessRecord, cursor: String?): SongPage
     suspend fun genres(access: AccessRecord): List<Genre>
     suspend fun genre(access: AccessRecord, name: String): GenreDetail
-    suspend fun albums(access: AccessRecord, cursor: String?): AlbumPage
+    suspend fun albums(access: AccessRecord, cursor: String?, year: Int? = null): AlbumPage
     suspend fun album(access: AccessRecord, id: String): RemoteAlbum
     suspend fun track(access: AccessRecord, id: String): RemoteTrack
     suspend fun search(access: AccessRecord, term: String, cursor: String?): SearchPage
@@ -139,9 +139,14 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
     override suspend fun genre(access: AccessRecord, name: String) = parse {
         OnlineJson.genre(library(access, "genres", name, mapOf("limit" to "100"))).also { require(it.name == name) }
     }
-    override suspend fun albums(access: AccessRecord, cursor: String?): AlbumPage = parse {
+    override suspend fun albums(access: AccessRecord, cursor: String?, year: Int?): AlbumPage = parse {
         OnlineJson.albums(JSONObject(request(address(access), "albums", "GET", listOf("api", "library", "albums"), access,
-            query = buildMap { put("limit", "40"); put("sort", "alphabeticalByName"); if (cursor != null) put("cursor", cursor) }).text))
+            query = buildMap {
+                put("limit", "40")
+                put("sort", "alphabeticalByName")
+                if (cursor != null) put("cursor", cursor)
+                if (year != null) put("year", year.toString())
+            }).text))
     }
     override suspend fun album(access: AccessRecord, id: String): RemoteAlbum = parse {
         OnlineJson.album(JSONObject(request(address(access), "album", "GET", listOf("api", "library", "albums", id), access).text))
@@ -266,6 +271,9 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
                         currentCoroutineContext().ensureActive()
                         outcome = "network"
                         if (method != "GET" || attempt == 2) throw OnlineFailure(OnlineFailure.Kind.NETWORK)
+                        // After a long pause several idle sockets can have expired together.
+                        // Don't spend our only retry on another one. Active calls are unaffected.
+                        client.connectionPool.evictAll()
                         delay(300L + Random.nextLong(300))
                     } finally {
                         Log.i("HirmosHttp", "provider=hirmos operation=$operation attempt=$attempt outcome=$outcome elapsedMs=${(System.nanoTime()-started)/1_000_000}")
