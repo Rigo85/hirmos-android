@@ -88,9 +88,11 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
     val rejected by model.commandMessage.collectAsStateWithLifecycle()
     val current = if (player.loaded) view.queue.getOrNull(player.index) else null
     var panel by rememberSaveable { mutableStateOf<ListeningPanel?>(null) }
-    var tab by rememberSaveable(inventory.owner) { mutableStateOf(DownloadView.ALBUMS) }
+    var tab by rememberSaveable(inventory.owner) {
+        mutableStateOf(if (view.entry?.isAlbum == false) DownloadView.ARTISTS else DownloadView.ALBUMS)
+    }
     var query by rememberSaveable(inventory.owner) { mutableStateOf("") }
-    var group by rememberSaveable(inventory.owner) { mutableStateOf<String?>(null) }
+    var group by rememberSaveable(inventory.owner) { mutableStateOf(view.entry?.id) }
     var linked by rememberSaveable(inventory.owner) { mutableStateOf<Pair<MusicEntity, String>?>(null) }
     val focus = LocalFocusManager.current
     val navigation = remember(inventory.owner, focus) {
@@ -218,10 +220,11 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
 }
 
 @Composable
-private fun LocalSong(track: Original, selected: Boolean, playing: Boolean, choose: () -> Unit) {
+internal fun LocalSong(track: Original, selected: Boolean, playing: Boolean,
+    action: String = "Ir a", choose: () -> Unit) {
     // The credit and title are sibling targets. A play action on the whole row would
     // have its centre inside the album link, including for accessibility actions.
-    val select = Modifier.clickable(onClickLabel = "Ir a " + track.title, onClick = choose)
+    val select = Modifier.clickable(onClickLabel = "$action " + track.title, onClick = choose)
     Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
         OfflineCover(track, Modifier.size(44.dp).then(select))
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
@@ -240,7 +243,7 @@ private fun LocalSong(track: Original, selected: Boolean, playing: Boolean, choo
 }
 
 @Composable
-private fun OfflineCover(track: Original, modifier: Modifier, size: Int = 128) {
+internal fun OfflineCover(track: Original, modifier: Modifier, size: Int = 128) {
     val assets = (LocalContext.current.applicationContext as HirmosApplication).downloads.shelf.assets
     key(track.owner, track.fileId, size) {
         val art by produceState<android.graphics.Bitmap?>(null) {

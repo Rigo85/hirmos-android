@@ -21,7 +21,7 @@ discografía y artistas relacionados cuando el servidor los proporciona.
 - **Buscar** consulta el catálogo del servidor. Toca un título para abrir su
   álbum o pulsa ▶ en el resultado para seguir desde esa pista. Las canciones
   sin álbum se seleccionan individualmente.
-- Pulsa ▶ en **Populares**, en las canciones de un artista o en un género
+- Con red, pulsa ▶ en **Populares**, en las canciones de un artista o en un género
   para reproducir las pistas cargadas en el orden de esa lista. En un
   álbum puedes reproducir en orden o elegir **Aleatorio**.
 - Toca el título o la portada en la barra inferior para ampliar el reproductor.
@@ -187,7 +187,16 @@ Puedes detener esta tarea y seguir escuchando la música guardada.
 
 ### Escuchar sin conexión
 
-1. Entra en **Descargas → Sin conexión** y elige una canción. El teléfono
+Si pierdes la red con el catálogo abierto, toca el título de una canción
+o el nombre del disco en **Populares** para ver lo guardado. Los enlaces
+del reproductor y la biblioteca usan la misma copia. Si ya estás en la
+ficha de un álbum, puedes ver sus descargas allí mismo. Abrir una ficha
+conserva la reproducción actual.
+
+1. Pulsa **Reproducir sin conexión** para empezar por la primera pista
+   guardada o toca una pista para empezar por ella. También puedes entrar
+   por **Descargas → Sin conexión**. Si abres Hirmos sin red con tu perfil
+   guardado, elige **Escuchar sin conexión** en el acceso. El teléfono
    usa una cola local. Si estaba sonando el escritorio, seguirá sonando allí.
 2. Puedes cambiar de canción, repetir, consultar la cola y ajustar las
    letras sincronizadas guardadas. El ajuste se conserva en el teléfono.

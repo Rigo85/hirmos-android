@@ -82,7 +82,9 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     val query = remember { TextFieldState(state.results?.term.orEmpty()) }
     var logout by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
-    val downloads = (LocalContext.current.applicationContext as HirmosApplication).downloads
+    val app = LocalContext.current.applicationContext as HirmosApplication
+    val downloads = app.downloads
+    val network by app.networkAvailable.collectAsStateWithLifecycle(remember(app) { app.hasNetwork() })
     val account = state.account ?: return
     val owner = remember(state.server, account.id) { ownerKey(state.server, account.id) }
     val overview by downloads.overview.collectAsStateWithLifecycle(Downloads())
@@ -102,7 +104,7 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
         menu = false
         saved = true
     }
-    val downloadActions = DownloadActions(downloads, owner, local, showSaved)
+    val downloadActions = DownloadActions(downloads, owner, local, showSaved, network, model::playDownloaded)
     val available = !state.busy && remaining == 0L
     val goBack = {
         focus.clearFocus()
@@ -121,8 +123,8 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
         }
     }
     BackHandler(onBack = goBack)
-    LaunchedEffect(state.destination, state.section, state.loaded, state.busy, state.message, available) {
-        if (available && !state.loaded && state.detail == null && state.message == null) repository.loadPage()
+    LaunchedEffect(state.destination, state.section, state.loaded, state.busy, state.message, available, network) {
+        if (network && available && !state.loaded && state.detail == null && state.message == null) repository.loadPage()
     }
     val stats by produceState<LibraryStats?>(null, state.catalogRevision) { value = repository.stats() }
     var panel by rememberSaveable { mutableStateOf<ListeningPanel?>(null) }
@@ -215,6 +217,13 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                     if (if (saved) local.busy else state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
                 }
                 if (!saved && local.scheduled) TransferStrip(downloadActions)
+                if (!network && !saved && state.detail !is Detail.Saved && state.album == null) {
+                    Row(Modifier.fillMaxWidth().background(SurfaceRaised).padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Sin red", color = Muted, fontSize = 14.sp)
+                        TextButton(onClick = { model.enterLocal(owner) }) { Text("Escuchar sin conexión") }
+                    }
+                }
             }
         }, bottomBar = {
             Column(Modifier.background(SurfaceColor).navigationBarsPadding()

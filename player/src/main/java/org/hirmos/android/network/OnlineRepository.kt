@@ -12,6 +12,9 @@ enum class LibrarySection { ALBUMS, ARTISTS, TRACKS, GENRES }
 sealed interface Detail {
     val key: Long
     data class Album(override val key: Long, val album: RemoteAlbum, val focus: String?) : Detail
+    // A link into the current profile's inventory, never an online playback selection.
+    data class Saved(override val key: Long, val id: String, val isAlbum: Boolean,
+        val focus: String?, val reason: OnlineFailure.Kind) : Detail
     data class Artist(override val key: Long, val info: ArtistDetail, val songs: SongPage?,
         val songError: String? = null) : Detail
     data class Style(override val key: Long, val genre: GenreDetail) : Detail
@@ -312,8 +315,18 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         if (!ready()) return
         submit { showArtist(requireNotNull(credential.value), id) }
     }
+    private suspend fun <T : Any> readDetail(id: String, isAlbum: Boolean, focus: String? = null,
+        read: suspend () -> T): T? = try {
+        read()
+    } catch (e: OnlineFailure) {
+        currentCoroutineContext().ensureActive()
+        if (e.kind != OnlineFailure.Kind.NETWORK && e.kind != OnlineFailure.Kind.UNAVAILABLE) throw e
+        mutable.value = state.value.push(Detail.Saved(generation, id, isAlbum, focus, e.kind))
+            .copy(retryAt = now() + e.retryAfterMs)
+        null
+    }
     private suspend fun showArtist(access: AccessRecord, id: String) {
-        val artist = gateway.artist(access, id)
+        val artist = readDetail(id, isAlbum = false) { gateway.artist(access, id) } ?: return
         currentCoroutineContext().ensureActive()
         // Use the canonical reference chosen by Hirmos, even if we came from a variant.
         val detail = Detail.Artist(generation, artist, null)
@@ -367,7 +380,7 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         if (state.value.phase != AccessPhase.READY || state.value.retryAt > now()) return
         submit {
             val access = requireNotNull(record)
-            val album = gateway.album(access, id)
+            val album = readDetail(id, isAlbum = true, focus = focusTrackId) { gateway.album(access, id) } ?: return@submit
             currentCoroutineContext().ensureActive()
             if (album.id != id || (focusTrackId != null && album.startIndex(focusTrackId) == null)) {
                 mutable.value = mutable.value.copy(message = "El álbum cambió. Actualiza los resultados para volver a elegir.")

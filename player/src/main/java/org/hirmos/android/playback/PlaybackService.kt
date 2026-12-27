@@ -32,6 +32,7 @@ import org.hirmos.android.downloads.ownerKey
 import org.hirmos.android.offline.LocalPhase
 import org.hirmos.android.offline.LocalView
 import org.hirmos.android.offline.OfflinePlayer
+import org.hirmos.android.offline.SavedGroup
 import kotlinx.coroutines.*
 import java.io.FileDescriptor
 import java.io.PrintWriter
@@ -324,6 +325,10 @@ class PlaybackService : MediaSessionService() {
                     // Reject taps from an earlier profile, even when credentials just changed.
                     if (args.getString("owner") != owner || state.phase == AccessPhase.INITIAL ||
                         state.phase != AccessPhase.READY && state.busy) return
+                    val choice = if (args.containsKey("choice")) {
+                        if (state.phase != AccessPhase.READY) return
+                        app.offline.takeForEntry(args.getString("choice"), owner) ?: return
+                    } else null
                     if (!onlineRequested) saveCheckpoint()
                     app.offline.show(LocalView(LocalPhase.ENTERING))
                     try { modeStore.offline(owner) }
@@ -333,11 +338,13 @@ class PlaybackService : MediaSessionService() {
                         app.offline.show(LocalView(LocalPhase.STANDARD))
                         return
                     }
-                    restoreDownloads(owner)
+                    restoreDownloads(owner, choice?.entry)
+                    // Only an explicit user selection can start audio. Mode restoration stays paused.
+                    if (choice != null) local?.play(choice)
                     facade.refresh()
                 }
                 REQUEST_ONLINE -> {
-                    app.offline.show(app.offline.state.value.copy(phase = LocalPhase.RETURNING, message = null))
+                    app.offline.show(app.offline.state.value.copy(phase = LocalPhase.RETURNING, message = null, entry = null))
                     app.online.requestReturn()
                 }
                 CANCEL_RETURN -> {
@@ -396,7 +403,7 @@ class PlaybackService : MediaSessionService() {
         } finally { changingMode = false }
     }
 
-    private suspend fun restoreDownloads(owner: String) {
+    private suspend fun restoreDownloads(owner: String, entry: SavedGroup? = null) {
         app.stopReports()
         app.downloads.pause()
         connecting?.cancelAndJoin()
@@ -420,7 +427,7 @@ class PlaybackService : MediaSessionService() {
             resources.openRawResource(R.raw.hirmos_cover).use { it.readBytes() }
         }
         local = offline
-        offline.open()
+        offline.open(entry)
     }
 
     private fun unavailable() {
@@ -452,7 +459,7 @@ class PlaybackService : MediaSessionService() {
             try {
                 val album = if (action != SELECT_ALBUM) null else {
                     val id = requireNotNull(args.getString("albumId")).also { require(it.length in 1..2048) }
-                    HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).album(access, id)
+                    HirmosHttp(BuildConfig.ALLOW_LAB_HTTP, app::hasNetwork).album(access, id)
                 }
                 withTimeout(12_000) { while (app.onlinePlayback.state.value.busy) delay(20) }
                 ensureActive()
@@ -556,7 +563,7 @@ class PlaybackService : MediaSessionService() {
                 metrics = trace
                 coordinator = OnlineCoordinator(id, clock, ExoOnlineAudio(player, access, BuildConfig.ALLOW_LAB_HTTP, preload, mediaSource, trace),
                     EndTransitionGuard(this@PlaybackService), app.onlinePlayback,
-                    { ref -> HirmosHttp(BuildConfig.ALLOW_LAB_HTTP).track(access, ref) },
+                    { ref -> HirmosHttp(BuildConfig.ALLOW_LAB_HTTP, app::hasNetwork).track(access, ref) },
                     { scope, snapshot, terminal -> PlaybackSocket(access, id, BuildConfig.ALLOW_LAB_HTTP, clock, scope, snapshot, terminal, metrics = trace) },
                     { facade.refresh() }, { selectionRequest?.cancel() }, metrics = trace)
                 facade.refresh()

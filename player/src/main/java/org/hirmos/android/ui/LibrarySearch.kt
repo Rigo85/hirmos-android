@@ -82,18 +82,21 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
         val focused = track.id == focus
         val playing = current && actions.playback.playing
         val album = albumId ?: track.albumId
+        val preview = album != null && LocalDownloads.current?.network == false
         val onAlbum = albumId != null
         val numbered = source?.second == SongSection.POPULAR || source?.second == SongSection.RECENT || metrics != null
         val toggle = onAlbum && current && actions.playback.hasPlayer && (!focused || playing)
-        val pause = toggle && playing
-        val enabled = if (toggle) actions.playback.canToggle else actions.playback.canPlay
+        val pause = !preview && toggle && playing
+        val enabled = if (preview) actions.enabled else if (toggle) actions.playback.canToggle else actions.playback.canPlay
         val label = when {
+            preview -> "Ver descarga de"
             pause -> "Pausar"
             section == "results" && album != null -> "Reproducir desde"
             else -> "Reproducir"
         }
         val play = {
             when {
+                preview -> actions.repository.openAlbum(album, track.id)
                 toggle -> actions.controls.toggle(playing)
                 onAlbum -> actions.controls.play(track.copy(albumId = albumId))
                 source != null -> actions.controls.list(SongChoice(source.first, source.second, index, track.id, tracks.size))

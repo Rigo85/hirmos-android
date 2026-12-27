@@ -47,6 +47,18 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
         downloads.SaveableStateProvider("downloads") { DownloadScreen(modifier) }
         return
     }
+    val device = LocalDownloads.current
+    val detail = state.detail
+    val link = when {
+        detail is Detail.Saved -> detail
+        detail is Detail.Album && device?.network == false ->
+            Detail.Saved(detail.key, detail.album.id, true, detail.focus, OnlineFailure.Kind.NETWORK)
+        else -> null
+    }
+    if (device != null && link != null) {
+        key(link.key) { SavedDetail(link, device, modifier) }
+        return
+    }
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val width = maxWidth.coerceAtMost(1100.dp)
         val fontScale = LocalDensity.current.fontScale
@@ -65,6 +77,7 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
                 }
             }
             when (val detail = state.detail) {
+                is Detail.Saved -> Unit
                 is Detail.Album -> albumDetail(detail, actions)
                 is Detail.Artist -> artistDetail(detail, actions, columns, details.last().second)
                 is Detail.Recent -> recentPage(detail, actions)

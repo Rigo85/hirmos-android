@@ -46,7 +46,8 @@ interface OnlineGateway {
 }
 
 /** Credentials are immutable request inputs, not a process-wide cookie jar. */
-class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
+class HirmosHttp(private val allowLabHttp: Boolean = false,
+    private val hasNetwork: () -> Boolean = { true }) : OnlineGateway {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .addNetworkInterceptor { chain ->
             val response = chain.proceed(chain.request())
@@ -236,6 +237,10 @@ class HirmosHttp(private val allowLabHttp: Boolean = false) : OnlineGateway {
                     val started = System.nanoTime()
                     var outcome = "cancelled"
                     try {
+                        if (method == "GET" && !hasNetwork()) {
+                            outcome = "offline"
+                            throw OnlineFailure(OnlineFailure.Kind.NETWORK)
+                        }
                         client.newCall(request).await().use { response ->
                             outcome = response.code.toString()
                             if (asset != null && (response.isSuccessful || response.code == 404)) {

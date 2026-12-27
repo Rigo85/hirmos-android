@@ -23,6 +23,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.hirmos.android.downloads.*
 import org.hirmos.android.network.RemoteAlbum
 import org.hirmos.android.network.RemoteTrack
+import org.hirmos.android.offline.SavedGroup
 
 internal val DownloadIcon = outline("Download") {
     moveTo(12f, 3f); lineTo(12f, 15f); moveTo(7f, 10f); lineTo(12f, 15f); lineTo(17f, 10f)
@@ -33,7 +34,8 @@ internal val SavedIcon = outline("Saved") {
 }
 
 internal class DownloadActions(val controller: DownloadController, val owner: String,
-    val state: Downloads, val open: () -> Unit) {
+    val state: Downloads, val open: () -> Unit, val network: Boolean,
+    val playOffline: (Inventory, List<Original>, Int, SavedGroup) -> Unit) {
     fun save(plan: SavePlan) {
         controller.save(owner, plan)
         open()

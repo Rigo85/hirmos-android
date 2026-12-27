@@ -26,7 +26,7 @@ data class SongChoice(val page: Long, val section: SongSection, val index: Int, 
                 Triple("home", "activity:recent", detail.page.tracks) else return null
             is Detail.Listening -> if (section == SongSection.HABITS && detail.page.query.kind == HabitKind.TRACKS)
                 Triple("home", "habits:" + detail.page.query.period.wire, detail.page.tracks.map { it.item }) else return null
-            is Detail.Album, is Detail.Year -> return null
+            is Detail.Album, is Detail.Year, is Detail.Saved -> return null
         }
         if (tracks.size != count || tracks.getOrNull(index)?.id != id) return null
         return PlaybackSelection(type, reference, tracks, index)

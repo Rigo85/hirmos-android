@@ -143,6 +143,78 @@ class OnlineAccessTest {
             assertEquals(account.id, JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body!!.utf8()).getString("expectedUserId"))
         }
     }
+    @Test fun offlineLaunchKeepsTheProfileAndAlbumAndArtistLinksMakeZeroRequests() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val access = AccessRecord(origin.origin, info(), "hirmos_session=${"b".repeat(43)}; Path=/; HttpOnly; Max-Age=86400")
+            val available = java.util.concurrent.atomic.AtomicBoolean(false)
+            val store = MemoryStore(access)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+            try {
+                val repository = OnlineRepository(HirmosHttp(true, available::get), store, scope, true)
+                server.enqueue(reply(200, json()).build())
+                withContext(Dispatchers.Main) { repository.initialize() }
+                assertEquals(account, await(repository) { it.phase == AccessPhase.UNREACHABLE }.account)
+                assertNotNull(store.value?.cookie)
+                assertNull(repository.authenticatedAccess.value)
+                assertEquals(0, server.requestCount)
+                available.set(true)
+                withContext(Dispatchers.Main) { repository.retrySession() }
+                await(repository) { it.phase == AccessPhase.READY }
+                available.set(false)
+                withContext(Dispatchers.Main) { repository.openAlbum("record", "song") }
+                val saved = await(repository) { it.detail is Detail.Saved }
+                val page = saved.detail as Detail.Saved
+                assertTrue(page.isAlbum)
+                assertEquals("record", page.id)
+                assertEquals("song", page.focus)
+                assertNull(saved.album)
+                assertNull(SongChoice(page.key, SongSection.POPULAR, 0, "song", 1).resolve(page))
+                withContext(Dispatchers.Main) { repository.openArtist("guest") }
+                val artist = await(repository) { it.history.size == 2 }.detail as Detail.Saved
+                assertFalse(artist.isAlbum)
+                assertEquals("guest", artist.id)
+                withContext(Dispatchers.Main) { assertTrue(repository.back()) }
+                assertEquals(page, repository.state.value.detail)
+                assertEquals(1, server.requestCount)
+            } finally { scope.cancel() }
+        }
+    }
+
+    @Test fun onlyTransientDetailFailuresOfferTheDeviceCopyAndBackKeepsTheArtist() = runBlocking {
+        val gateway = FakeGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val store = MemoryStore(record())
+        try {
+            val repository = OnlineRepository(gateway, store, scope)
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            withContext(Dispatchers.Main) { repository.openArtist("artist") }
+            val artist = await(repository) { it.artistResults != null }.detail
+            for (kind in listOf(OnlineFailure.Kind.NETWORK, OnlineFailure.Kind.UNAVAILABLE,
+                OnlineFailure.Kind.FORBIDDEN, OnlineFailure.Kind.RATE_LIMIT, OnlineFailure.Kind.RESPONSE,
+                OnlineFailure.Kind.TLS, OnlineFailure.Kind.STORAGE)) {
+                gateway.albumFailure = OnlineFailure(kind)
+                withContext(Dispatchers.Main) { repository.openAlbum("album", "chosen") }
+                val state = await(repository) { it.detail is Detail.Saved || it.message != null }
+                if (kind == OnlineFailure.Kind.NETWORK || kind == OnlineFailure.Kind.UNAVAILABLE) {
+                    assertEquals(kind, (state.detail as Detail.Saved).reason)
+                    assertNull(state.message)
+                    withContext(Dispatchers.Main) { assertTrue(repository.back()) }
+                } else assertEquals(OnlineFailure(kind).userMessage, state.message)
+                assertEquals(artist, repository.state.value.detail)
+            }
+            gateway.albumFailure = null
+            withContext(Dispatchers.Main) { repository.openAlbum("album", "chosen") }
+            assertEquals("chosen", await(repository) { it.album != null }.focusTrackId)
+            gateway.albumFailure = OnlineFailure(OnlineFailure.Kind.SESSION)
+            withContext(Dispatchers.Main) { repository.openAlbum("album") }
+            assertNull(await(repository) { it.phase == AccessPhase.LOGIN }.detail)
+            assertNull(store.value?.cookie)
+        } finally { scope.cancel() }
+    }
+
     @Test fun safeRetryAndAuthFailureClassification() = runBlocking {
         MockWebServer().use { server ->
             server.start()
@@ -734,6 +806,7 @@ class OnlineAccessTest {
         val artistRequests = mutableListOf<Pair<String?, Boolean>>()
         var songsFor: String? = null
         var savedAlbum: RemoteAlbum? = null
+        var albumFailure: OnlineFailure? = null
         val years = mutableListOf<Pair<String?, Int>>()
         var fail: OnlineFailure? = null
         var gate: CompletableDeferred<Unit>? = null
@@ -777,8 +850,10 @@ class OnlineAccessTest {
             return if (cursor == null) AlbumPage(listOf(album), "next")
             else AlbumPage(listOf(album, album.copy(id = "second")), null)
         }
-        override suspend fun album(access: AccessRecord, id: String) =
-            savedAlbum ?: RemoteAlbum(id, "Test", "Test", 1, null, listOf(track(access, "chosen")))
+        override suspend fun album(access: AccessRecord, id: String): RemoteAlbum {
+            albumFailure?.let { throw it }
+            return savedAlbum ?: RemoteAlbum(id, "Test", "Test", 1, null, listOf(track(access, "chosen")))
+        }
         override suspend fun track(access: AccessRecord, id: String) = RemoteTrack(id, "Test", "Test", 1000, "Test", "album")
         override suspend fun search(access: AccessRecord, term: String, cursor: String?): SearchPage {
             fail?.let { throw it }

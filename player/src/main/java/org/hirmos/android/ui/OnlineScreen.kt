@@ -119,6 +119,18 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
                 if (returning && (state.phase == AccessPhase.READY || state.busy)) item {
                     Text("Comprobando el acceso. La música local seguirá sonando hasta validar tu cuenta.", color = Muted)
                     if (!player.connected) TextButton(onClick = model::connect) { Text("Recuperar reproductor") }
+                } else if (state.phase == AccessPhase.UNREACHABLE && state.account != null) {
+                    item {
+                        Text("Sin conexión a Hirmos", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text(if (returning) "Pulsa Volver para seguir escuchando lo guardado."
+                            else "Puedes escuchar tus descargas mientras se restablece la conexión.",
+                            color = Muted, modifier = Modifier.padding(vertical = 10.dp))
+                        OutlinedButton(onClick = repository::retrySession, enabled = available,
+                            modifier = Modifier.fillMaxWidth()) { Text("Comprobar acceso guardado") }
+                        TextButton(onClick = {
+                            if (returning) changeProfile = true else repository.logout(forgetAccount = true)
+                        }, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) { Text("Usar otra cuenta") }
+                    }
                 } else if (state.phase != AccessPhase.INITIAL) {
                     item {
                         Text(if (state.account != null) "Renovar acceso" else "Tu música, en Hirmos", fontSize = 26.sp,
@@ -143,10 +155,6 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                             Text(if (state.account == null) "Iniciar sesión" else "Renovar acceso")
                         }
-                        if (state.phase == AccessPhase.UNREACHABLE && state.account != null)
-                            OutlinedButton(onClick = repository::retrySession, enabled = available, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-                                Text("Comprobar acceso guardado")
-                            }
                         if (state.account != null || !returning && state.phase == AccessPhase.UNREACHABLE)
                             TextButton(onClick = {
                                 if (returning) changeProfile = true else repository.logout(forgetAccount = true)

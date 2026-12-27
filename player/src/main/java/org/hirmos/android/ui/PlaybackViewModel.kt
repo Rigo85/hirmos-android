@@ -19,6 +19,8 @@ import org.hirmos.android.online.RemoteTarget
 import org.hirmos.android.network.SongChoice
 import org.hirmos.android.playback.PlaybackService
 import org.hirmos.android.playback.toBundle
+import org.hirmos.android.downloads.Inventory
+import org.hirmos.android.offline.SavedGroup
 import org.hirmos.android.downloads.Original
 
 data class PlaybackUiState(
@@ -167,6 +169,17 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
     }
     fun localSamples() = command(PlaybackService.LOCAL_SAMPLES)
     internal fun enterLocal(owner: String) = command(PlaybackService.OPEN_DOWNLOADS, Bundle().apply { putString("owner", owner) })
+    internal fun playDownloaded(inventory: Inventory, tracks: List<Original>, index: Int, entry: SavedGroup) {
+        val token = offline.offerFromCatalog(inventory, tracks, index, entry)
+        if (token == null) {
+            commandFailure.value = if (tracks.size > 5000) "Elige hasta 5000 canciones." else "Revisa las canciones guardadas."
+            return
+        }
+        command(PlaybackService.OPEN_DOWNLOADS, Bundle().apply {
+            putString("owner", inventory.owner)
+            putString("choice", token)
+        })
+    }
     internal fun playLocal(tracks: List<Original>, index: Int = 0) {
         val token = offline.offer(tracks, index)
         if (token == null) {

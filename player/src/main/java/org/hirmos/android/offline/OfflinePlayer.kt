@@ -68,7 +68,7 @@ internal class OfflinePlayer(
         }
     }
 
-    suspend fun open() {
+    suspend fun open(entry: SavedGroup? = null) {
         shelf.recover(owner)
         val inventory = withContext(Dispatchers.IO) { shelf.inventory(owner) }
         val saved = ledger.restore(owner)
@@ -82,14 +82,19 @@ internal class OfflinePlayer(
         engine.addListener(this)
         if (usable.isNotEmpty()) replace(usable, index.coerceAtLeast(0), old?.takeIf { index >= 0 })
         val message = if (usable.size != saved.ids.size) "Hay canciones de la cola que ya no están guardadas." else null
-        view.show(LocalView(LocalPhase.LOCAL, inventory, queue, message))
+        view.show(LocalView(LocalPhase.LOCAL, inventory, queue, message, entry))
     }
 
     fun play(choice: OfflineSession.Choice) {
         val inventory = view.state.value.inventory ?: return
         if (closed || choice.owner != owner || inventory.owner != owner ||
             view.state.value.phase != LocalPhase.LOCAL) return
-        val available = choice.ids.map { inventory.songs[it]?.takeIf { song -> song.ready } ?: return }
+        val available = choice.ids.map { ref ->
+            inventory.songs[ref]?.takeIf { it.owner == owner && it.ready && choice.entry?.contains(it) != false } ?: run {
+                view.message("Alguna canción ya no está guardada. Revisa las descargas.")
+                return
+            }
+        }
         if (available.size !in 1..5000 || choice.start !in available.indices ||
             choice.ids.toSet().size != available.size) return
         replace(available, choice.start, null)
