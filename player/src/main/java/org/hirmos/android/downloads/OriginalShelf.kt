@@ -114,6 +114,14 @@ internal class OriginalShelf(
         }
     }
 
+    // An explicit metadata repair cannot change memberships or resurrect a removed selection.
+    @Synchronized fun fillCredit(owner: String, selection: Selection, album: org.hirmos.android.network.RemoteAlbum): Boolean {
+        if (selection.owner != owner || !selection.needsCredit || selection.albumId != album.id ||
+            selection.subtitle != album.artist) return false
+        val id = album.artistId?.takeIf(referencePattern::matches) ?: return false
+        return rows.fillCredit(owner, selection.key, selection.requestId, selection.subtitle, id) == 1
+    }
+
     /** Snapshot and all memberships are committed together. Never drop a previously kept song on refresh. */
     @Synchronized fun keep(owner: String, plan: SavePlan) {
         db.runInTransaction {
@@ -133,7 +141,7 @@ internal class OriginalShelf(
                 }
             }
             rows.remove(owner, plan.key)
-            rows.write(Selection(owner, plan.key, plan.title, plan.subtitle))
+            rows.write(Selection(owner, plan.key, plan.title, plan.subtitle, albumArtistId = plan.albumArtistId))
             rows.insert(plan.songs.mapIndexed { i, song -> Member(owner, plan.key, song.id, i) })
             for (previous in before) {
                 if (previous.ref in refs || rows.count(owner, previous.ref) > 0) continue

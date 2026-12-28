@@ -7,7 +7,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import org.hirmos.android.network.ArtworkPool
 import org.hirmos.android.network.RemoteTrack
 
-/** Same MediaSession for local samples and online audio; no independent Next in ExoPlayer online. */
+/** Same MediaSession for downloads and online audio; no independent Next in ExoPlayer online. */
 @UnstableApi
 internal class CoordinatedPlayer(private val engine: Player, private val onlineMode: () -> Boolean,
     private val coordinator: () -> OnlineCoordinator?, private val projection: OnlinePlaybackProjection,

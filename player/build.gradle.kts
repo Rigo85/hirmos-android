@@ -63,10 +63,11 @@ abstract class GenerateFixtures : DefaultTask() {
     }
 }
 val generateFixtures = tasks.register<GenerateFixtures>("generateFixtures") {
-    outputDirectory.set(layout.buildDirectory.dir("generated/fixtures/res"))
+    outputDirectory.set(layout.buildDirectory.dir("generated/fixtures/assets"))
 }
 androidComponents.onVariants { variant ->
-    variant.sources.res?.addGeneratedSourceDirectory(generateFixtures, GenerateFixtures::outputDirectory)
+    // Keep PCM data in the instrumentation APK only. Neither app variant ships it.
+    variant.androidTest?.sources?.assets?.addGeneratedSourceDirectory(generateFixtures, GenerateFixtures::outputDirectory)
 }
 
 dependencies {
@@ -85,6 +86,7 @@ dependencies {
     }
     ksp("androidx.room:room-compiler:2.8.5")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver3:5.5.1")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test:core-ktx:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")

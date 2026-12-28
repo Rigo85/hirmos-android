@@ -88,9 +88,9 @@ internal fun LazyListScope.habitsPage(detail: Detail.Listening, actions: Catalog
     when (query.kind) {
         HabitKind.ARTISTS -> grid(page.artists, cardColumns, "habitsArtists") { ArtistHabit(it, actions, detail = true) }
         HabitKind.ALBUMS -> grid(page.albums, cardColumns, "habitsAlbums") { (album, totals) ->
-            HabitCard(album.name, album.cover, album.artist, totals.summary(), artist = false, enabled = actions.enabled,
+            HabitCard(album.name, album.cover, album.artist, totals.summary(), artist = false, enabled = actions.navigation.enabled,
                 artistId = album.artistId) {
-                actions.repository.openAlbum(album.id)
+                actions.navigation.album(album.id)
             }
         }
         HabitKind.TRACKS -> trackList(page.tracks.map { it.item }, actions, "habits",
@@ -105,8 +105,8 @@ internal fun LazyListScope.habitsPage(detail: Detail.Listening, actions: Catalog
 internal fun ArtistHabit(habit: Habit<ArtistCard>, actions: CatalogActions, detail: Boolean = false) {
     val (artist, totals) = habit
     val songs = songCount(totals.trackCount) + if (!detail) "" else if (totals.trackCount == 1) " distinta" else " distintas"
-    HabitCard(artist.name, artist.cover, totals.summary(playsFirst = !detail), songs, artist = true, enabled = actions.enabled) {
-        actions.repository.openArtist(artist)
+    HabitCard(artist.name, artist.cover, totals.summary(playsFirst = !detail), songs, artist = true, enabled = actions.navigation.enabled) {
+        actions.navigation.open(MusicEntity.ARTIST, artist.id)
     }
 }
 

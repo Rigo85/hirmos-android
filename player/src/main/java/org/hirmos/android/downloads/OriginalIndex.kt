@@ -35,7 +35,10 @@ internal data class Original(
 
 @Entity(tableName = "selections", primaryKeys = ["owner", "key"])
 internal data class Selection(val owner: String, val key: String, val title: String, val subtitle: String,
-    val requestId: String = UUID.randomUUID().toString())
+    val requestId: String = UUID.randomUUID().toString(), val albumArtistId: String? = null) {
+    val albumId get() = key.takeIf { it.startsWith("album:") }?.removePrefix("album:")?.takeIf(referencePattern::matches)
+    val needsCredit get() = albumId != null && albumArtistId == null && subtitle.isNotBlank()
+}
 
 @Entity(tableName = "members", primaryKeys = ["owner", "selection", "ref"],
     indices = [Index("owner", "ref")],
@@ -44,7 +47,8 @@ internal data class Selection(val owner: String, val key: String, val title: Str
         ForeignKey(entity = Original::class, parentColumns = ["owner","ref"], childColumns = ["owner","ref"])])
 internal data class Member(val owner: String, val selection: String, val ref: String, val position: Int)
 
-internal data class SavePlan(val key: String, val title: String, val subtitle: String, val songs: List<RemoteTrack>) {
+internal data class SavePlan(val key: String, val title: String, val subtitle: String, val songs: List<RemoteTrack>,
+    val albumArtistId: String? = null) {
     init {
         require(songs.size in 1..5000 && songs.all { referencePattern.matches(it.id) })
         require(songs.distinctBy { it.id }.size == songs.size)
@@ -53,7 +57,8 @@ internal data class SavePlan(val key: String, val title: String, val subtitle: S
         fun track(track: RemoteTrack) = SavePlan("track:" + track.id, track.title, track.artist, listOf(track))
         fun album(album: RemoteAlbum): SavePlan {
             require(album.songCount == album.tracks.size && album.tracks.all { it.albumId == album.id })
-            return SavePlan("album:" + album.id, album.name, album.artist, album.tracks)
+            return SavePlan("album:" + album.id, album.name, album.artist, album.tracks,
+                album.artistId?.takeIf(referencePattern::matches))
         }
     }
 }
@@ -91,6 +96,10 @@ internal interface OriginalDao {
     @Query("SELECT count(*) FROM members WHERE owner=:owner AND ref=:ref")
     fun count(owner: String, ref: String): Int
     @Upsert fun write(row: Selection)
+    @Query("""UPDATE selections SET albumArtistId = :artist
+        WHERE owner = :owner AND `key` = :key AND requestId = :requestId
+          AND subtitle = :credit AND albumArtistId IS NULL""")
+    fun fillCredit(owner: String, key: String, requestId: String, credit: String, artist: String): Int
     @Insert fun insert(rows: List<Member>)
     @Query("DELETE FROM selections WHERE owner=:owner AND `key`=:key")
     fun remove(owner: String, key: String)
@@ -98,7 +107,8 @@ internal interface OriginalDao {
     fun pause(owner: String)
 }
 
-@Database(entities = [Original::class, Selection::class, Member::class], version = 1, exportSchema = true)
+@Database(entities = [Original::class, Selection::class, Member::class], version = 2, exportSchema = true,
+    autoMigrations = [AutoMigration(from = 1, to = 2)])
 internal abstract class OriginalIndex : RoomDatabase() {
     abstract fun rows(): OriginalDao
     companion object {

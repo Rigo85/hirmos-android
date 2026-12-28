@@ -9,11 +9,14 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,7 +30,7 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
         key(section, section == LibrarySection.ARTISTS && state.withAlbums) { rememberLazyListState() }
     }
     val home = rememberLazyListState()
-    val results = key(state.results?.term) { rememberLazyListState() }
+    val results = key(state.searchTerm) { rememberLazyListState() }
     val details = state.history.map { detail ->
         key(detail.key) {
             val index = if (detail is Detail.Album) detail.focus?.let { detail.album.startIndex(it) } else null
@@ -40,23 +43,34 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
         Destination.HOME -> home
         Destination.SEARCH -> results
     }
-    LaunchedEffect(state.message) { if (state.message != null) list.scrollToItem(0) }
-    val actions = remember(available, playing, controls, repository) { CatalogActions(repository, available, playing, controls) }
+    LaunchedEffect(state.message) {
+        if (state.message != null && state.failure != OnlineFailure.Kind.NETWORK &&
+            state.failure != OnlineFailure.Kind.UNAVAILABLE) list.scrollToItem(0)
+    }
+    val navigation = LocalMusicNavigation.current
+    val actions = remember(available, playing, controls, repository, navigation) {
+        CatalogActions(repository, available, playing, controls, navigation)
+    }
     val downloads = rememberSaveableStateHolder()
+    val device = LocalDownloads.current
     if (saved) {
-        downloads.SaveableStateProvider("downloads") { DownloadScreen(modifier) }
+        // Restoring the online transfers tab must not hide the albums on a later offline visit.
+        // Keep this visit stable, including its filter, if the network changes while it is open.
+        val offlineVisit = rememberSaveable { device?.network == false }
+        downloads.SaveableStateProvider(if (offlineVisit) "downloads:local" else "downloads") {
+            DownloadScreen(modifier, offlineVisit)
+        }
         return
     }
-    val device = LocalDownloads.current
     val detail = state.detail
-    val link = when {
-        detail is Detail.Saved -> detail
-        detail is Detail.Album && device?.network == false ->
-            Detail.Saved(detail.key, detail.album.id, true, detail.focus, OnlineFailure.Kind.NETWORK)
-        else -> null
-    }
+    val link = detail as? Detail.Saved
     if (device != null && link != null) {
-        key(link.key) { SavedDetail(link, device, modifier) }
+        key(link.key) { SavedDetail(link, device, modifier, list) }
+        return
+    }
+    if (device?.browsingLocal == true && detail == null) {
+        val key = if (state.destination == Destination.LIBRARY) state.section.name else state.destination.name
+        downloads.SaveableStateProvider("local:$key") { DeviceBrowser(state, actions, device, modifier) }
         return
     }
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
@@ -105,13 +119,13 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
                 }
                 null -> when (state.destination) {
                     Destination.HOME -> homePage(state, actions, columns)
-                    Destination.SEARCH -> if (state.results == null) item {
+                    Destination.SEARCH -> if (state.results == null || state.results.term != state.searchTerm) item {
                         CatalogTitle("BUSCAR", "Encuentra tu música")
                         Text("Busca un artista, un álbum o una canción en la barra superior.", color = Muted)
                     } else searchResults(state.results, actions, columns)
                     Destination.LIBRARY -> {
                         item { CatalogTitle("TU COLECCIÓN", "Tu biblioteca") }
-                        item { LibraryTabs(state, stats, available, repository) }
+                        item { LibraryTabs(state, stats, state.canNavigate, repository) }
                         libraryPage(state, actions, columns)
                     }
                 }
@@ -121,28 +135,39 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
 }
 
 @Composable
-private fun LibraryTabs(state: OnlineState, stats: LibraryStats?, available: Boolean, repository: OnlineRepository) {
+internal fun LibraryTabs(state: OnlineState, stats: LibraryStats?, available: Boolean, repository: OnlineRepository,
+    device: Boolean = false) {
+    val openLocal = device || LocalDownloads.current?.network == false
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scale = LocalDensity.current.fontScale
         val columns = if (maxWidth / scale < 286.dp) 2 else 4
         val compact = maxWidth / scale / columns < 85.dp
+        val showCounts = stats != null || (!device && state.withAlbums && state.artists != null)
         Column {
             LibrarySection.entries.chunked(columns).forEach { sections ->
-                Row(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                     for (section in sections) {
                         val (label, count) = when (section) {
                             LibrarySection.ALBUMS -> "Álbumes" to stats?.albums
-                            LibrarySection.ARTISTS -> "Artistas" to if (state.withAlbums) state.artists?.total else stats?.artists
+                            LibrarySection.ARTISTS -> "Artistas" to if (!device && state.withAlbums) state.artists?.total else stats?.artists
                             LibrarySection.TRACKS -> "Canciones" to stats?.tracks
-                            LibrarySection.GENRES -> "Géneros" to stats?.genres
+                            LibrarySection.GENRES -> "Géneros" to stats?.genres?.takeUnless { device }
                         }
                         val active = section == state.section
                         Column(Modifier.weight(1f).heightIn(min = 48.dp)
-                            .selectable(active, available, role = Role.Tab) { repository.navigate(Destination.LIBRARY, section) },
+                            .selectable(active, available, role = Role.Tab) { repository.navigate(Destination.LIBRARY, section, openLocal) },
                             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Bottom) {
                             Text(label, fontWeight = FontWeight.Bold, fontSize = if (compact) 13.sp else 15.sp,
                                 lineHeight = 19.sp, color = if (active) Amber else Muted)
-                            if (count != null) Text(count.toString(), color = Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                            if (showCounts) {
+                                // Keep a count line under every label. Offline genres are unavailable, not zero.
+                                val onlineOnly = device && section == LibrarySection.GENRES
+                                Text(count?.toString() ?: if (onlineOnly) "—" else "",
+                                    modifier = if (onlineOnly) Modifier.clearAndSetSemantics {
+                                        contentDescription = "Solo en línea"
+                                    } else Modifier,
+                                    color = Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                            }
                             Box(Modifier.padding(top = 6.dp).fillMaxWidth().height(2.dp).background(if (active) Amber else Line))
                         }
                     }

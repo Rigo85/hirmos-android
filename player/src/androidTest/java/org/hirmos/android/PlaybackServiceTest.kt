@@ -2,7 +2,6 @@ package org.hirmos.android
 
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -41,10 +40,6 @@ internal object DeviceTest {
         val future = main { MediaController.Builder(context,
             SessionToken(context, ComponentName(context, PlaybackService::class.java))).buildAsync() }
         return future.get(20, TimeUnit.SECONDS).also { player ->
-            if ((context.applicationContext as HirmosApplication).onlinePlayback.state.value.active) {
-                main { player.sendCustomCommand(androidx.media3.session.SessionCommand(PlaybackService.LOCAL_SAMPLES, android.os.Bundle.EMPTY), android.os.Bundle.EMPTY) }
-                    .get(20, TimeUnit.SECONDS)
-            }
             await("Catalog did not restore") { main { player.mediaItemCount == 2 } }
         }
     }
@@ -72,13 +67,14 @@ class PlaybackServiceTest {
     @Before fun open() {
         DeviceTest.shell("input keyevent 224")
         DeviceTest.shell("wm dismiss-keyguard")
+        TestAlbum.seed()
         screen = ActivityScenario.launch(MainActivity::class.java)
         controller = DeviceTest.connect()
     }
     @After fun close() {
         controller?.let { player -> DeviceTest.main { player.pause(); player.release() } }
         screen?.close()
-        DeviceTest.context.stopService(Intent(DeviceTest.context, PlaybackService::class.java))
+        TestAlbum.finish()
         DeviceTest.shell("input keyevent 224")
         DeviceTest.shell("wm dismiss-keyguard")
     }

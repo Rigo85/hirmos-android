@@ -47,6 +47,34 @@ class OriginalShelfTest {
         } finally { db.close(); dir.deleteRecursively() }
     }
 
+    @Test fun onlyTheCurrentOwnersMatchingSelectionCanGainACredit() = test {
+        shelf.keep(owner, SavePlan.album(album))
+        val first = snapshot.selections.single().info
+        val credited = album.copy(artistId = "artist")
+        assertTrue(first.needsCredit)
+        assertFalse(shelf.fillCredit("other", first, credited))
+        assertFalse(shelf.fillCredit(owner, first, album))
+        assertFalse(shelf.fillCredit(owner, first, credited.copy(id = "different")))
+        assertFalse(shelf.fillCredit(owner, first, credited.copy(artist = "Another artist")))
+        assertFalse(shelf.fillCredit(owner, first, credited.copy(artistId = "bad/id")))
+        shelf.keep(owner, SavePlan.album(album))
+        val before = snapshot
+        assertFalse(shelf.fillCredit(owner, first, credited))
+        val current = before.selections.single().info
+        assertTrue(shelf.fillCredit(owner, current, credited))
+        assertFalse(shelf.fillCredit(owner, current, credited.copy(artistId = "wrong")))
+        val after = snapshot
+        assertEquals(before.songs, after.songs)
+        assertEquals(before.selections.single().songs, after.selections.single().songs)
+        assertEquals(current.copy(albumArtistId = "artist"), after.selections.single().info)
+        shelf.remove(after.selections.single().info)
+        assertFalse(shelf.fillCredit(owner, current, credited))
+        assertTrue(snapshot.selections.isEmpty())
+        shelf.keep(owner, SavePlan.album(credited))
+        assertEquals("artist", snapshot.selections.single().info.albumArtistId)
+        assertEquals(0, server.requestCount)
+    }
+
     private fun lines(level: Int, offset: Long = 0): ByteArray {
         val word = if (level < 3) "" else ""","words":[{"text":"OK","startMs":1200,"endMs":1400}]"""
         val time = if (level < 2) "null" else "1200"

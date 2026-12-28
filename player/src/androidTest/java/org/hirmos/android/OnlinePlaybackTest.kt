@@ -16,6 +16,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.hirmos.android.network.*
 import org.hirmos.android.online.*
+import org.hirmos.android.playback.playbackTap
+import org.hirmos.android.playback.toBundle
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -284,6 +286,97 @@ class OnlinePlaybackTest {
         elapsed = 31_000
         assertEquals(0L, clock.remaining(EPOCH + 30_000))
     }
+    @Test fun playFromFreePauseUsesOneControlAndWaitsForAckEvenIfTheEventWon() = trial { h ->
+        h.emit(freePause())
+        val view = h.view.state.value
+        assertTrue(view.canToggle && !view.canControl)
+        val tap = requireNotNull(view.tap(h.view.profile))
+        assertEquals(tap, tap.toBundle().playbackTap())
+        assertFalse(h.audio.wantsPlayback)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        onMain {
+            h.coordinator.tapped(tap, "play")
+            h.coordinator.tapped(tap, "play")
+        }
+        val request = h.next()
+        assertEquals("playback:control", request.command.event)
+        val sent = JSONObject(request.command.body)
+        assertEquals("play", sent.getString("action"))
+        assertEquals("user", sent.getString("reason"))
+        assertFalse(sent.has("positionMs"))
+        assertEquals(ITEM_A, sent.getJSONObject("anchor").getString("currentQueueItemId"))
+        val resumed = wire(2, DEVICE).put("leaseEpoch", 2).put("positionMs", 58_660)
+        h.emit(resumed)
+        assertFalse(h.audio.wantsPlayback || h.coordinator.owns())
+        request.ack.complete(reply(resumed, "duplicate"))
+        h.await { h.audio.wantsPlayback && !h.view.state.value.busy }
+        assertEquals(58_660L, h.audio.position)
+        assertEquals(1, h.audio.loads)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        onMain { h.coordinator.tapped(tap, "play") }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+
+    @Test fun noPlayOnChangedDestinationProfileAttemptOrDelayedConfirmation() = trial { h ->
+        h.emit(freePause())
+        val original = requireNotNull(h.view.state.value.tap(h.view.profile))
+        onMain {
+            h.coordinator.tapped(original.copy(profile = "another"), "play")
+            h.coordinator.tapped(original, "claim")
+            h.coordinator.tapped(original, "next")
+        }
+        h.emit(wire(2, OTHER).put("status", "paused"))
+        val desktop = requireNotNull(h.view.state.value.tap(h.view.profile))
+        onMain { h.coordinator.tapped(original, "play") }
+        h.emit(freePause(3).put("attempt", 2))
+        onMain {
+            h.coordinator.tapped(desktop, "play")
+            h.coordinator.tapped(desktop, "claim")
+            h.coordinator.tapped(original, "play")
+        }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        val latest = requireNotNull(h.view.state.value.tap(h.view.profile))
+        onMain { h.coordinator.tapped(latest, "play") }
+        val request = h.next()
+        // A duplicate can describe the same phone with a different execution.
+        request.ack.complete(reply(wire(4, DEVICE, second = true).put("leaseEpoch", 2), "duplicate"))
+        h.await { !h.view.state.value.busy }
+        assertFalse(h.coordinator.owns() || h.audio.wantsPlayback)
+        assertEquals(0, h.audio.loads)
+    }
+
+    @Test fun conflictFromFreePauseNeverRebasesOntoAPausedDesktop() = trial { h ->
+        h.emit(freePause())
+        val tap = requireNotNull(h.view.state.value.tap(h.view.profile))
+        onMain { h.coordinator.tapped(tap, "play") }
+        val request = h.next()
+        request.ack.complete(reply(wire(2, OTHER).put("status", "paused"), "conflict"))
+        h.await { !h.view.state.value.busy }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        val remote = requireNotNull(h.view.state.value.tap(h.view.profile))
+        assertEquals(Output.REMOTE, remote.output)
+        h.emit(wire(3, OTHER).put("status", "paused").put("positionMs", 15_000))
+        onMain { h.coordinator.tapped(remote, "play") }
+        val play = h.next()
+        assertEquals("playback:control", play.command.event)
+        play.ack.complete(reply(wire(4, OTHER)))
+        h.await { !h.view.state.value.busy }
+        assertEquals(0, h.audio.loads)
+    }
+
+    @Test fun expiredLeaseResyncsOnceWithoutImplicitClaimOrPlay() = trial { h ->
+        h.emit(wire(1, OTHER).put("status", "paused"))
+        h.elapsed = 62_000
+        h.await { h.transport.syncs == 1 && h.view.state.value.remote == null }
+        delay(1_150)
+        assertEquals(1, h.transport.syncs)
+        assertFalse(h.view.state.value.canToggle)
+        h.emit(freePause(2))
+        assertTrue(h.view.state.value.canResumeHere)
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        assertFalse(h.audio.wantsPlayback)
+    }
+
     @Test fun restoredOwnershipDoesNotAutoplay() = trial { h ->
         h.emit(wire(owner = DEVICE)); delay(100)
         assertFalse(h.audio.wantsPlayback)
@@ -1018,7 +1111,7 @@ class OnlinePlaybackTest {
     private class Harness(holdLookup: Boolean) {
         var elapsed = 0L
         val metrics = PlaybackMetrics { elapsed }
-        val audio = Audio(metrics); val guard = Guard(); val view = OnlinePlaybackProjection()
+        val audio = Audio(metrics); val guard = Guard(); val view = OnlinePlaybackProjection().apply { profile = "fixture" }
         val transport = Transport()
         val lookup = CompletableDeferred<RemoteTrack>()
         var lookupStarted = false
@@ -1119,6 +1212,8 @@ class OnlinePlaybackTest {
         private val DATE = DateTimeFormatter.RFC_1123_DATE_TIME.format(Instant.ofEpochMilli(EPOCH).atZone(ZoneOffset.UTC))
         private suspend fun <T> onMain(action: () -> T): T = withContext(Dispatchers.Main) { action() }
         private fun reply(wire: JSONObject, status: String = "accepted") = JSONObject().put("status", status).put("snapshot", wire)
+        private fun freePause(revision: Int = 1) = wire(revision).put("leaseExpiresAt", JSONObject.NULL)
+            .put("status", "paused").put("positionMs", 58_660)
         private fun wire(revision: Int = 1, owner: String? = null, second: Boolean = false): JSONObject = JSONObject()
             .put("protocolVersion", 6).put("sessionId", "30000000-0000-4000-8000-000000000001")
             .put("revision", revision).put("queueRevision", 1).put("leaseEpoch", 1).put("attempt", 1)

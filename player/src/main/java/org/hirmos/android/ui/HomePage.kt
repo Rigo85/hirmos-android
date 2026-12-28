@@ -100,8 +100,14 @@ private fun HomeTitle(label: String, title: String, link: String? = null, enable
 }
 
 @Composable
-private fun NowCard(track: RemoteTrack, actions: CatalogActions) {
+internal fun NowCard(track: RemoteTrack, actions: CatalogActions) {
     val state = actions.playback
+    if (state.lastPosition != null) {
+        Surface(shape = RoundedCornerShape(16.dp), color = SurfaceRaised) {
+            LastSongCard(track, state.lastPosition, Modifier.fillMaxWidth().padding(14.dp))
+        }
+        return
+    }
     val colors = listOf(Color(0xff191711), Color(0xff17191e), Color(0xff11141a))
     Surface(shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, Line)) {
         BoxWithConstraints(Modifier.fillMaxWidth().background(Brush.linearGradient(colors))) {
@@ -115,11 +121,11 @@ private fun NowCard(track: RemoteTrack, actions: CatalogActions) {
                 val albumId = track.albumId
                 val cover = Modifier.size(if (wide) 140.dp else if (compact) 68.dp else 92.dp)
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CatalogArtwork(track.cover, track.title, if (albumId == null) cover else
-                        cover.clickable(enabled = actions.enabled, onClickLabel = "Abrir álbum") {
-                            actions.repository.openAlbum(albumId, track.id)
+                    CurrentCover(track, if (albumId == null) cover else
+                        cover.clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir álbum") {
+                            actions.navigation.album(albumId, track.id)
                         })
-                    if (compact && state.hasPlayer) {
+                    if (compact && state.showToggle) {
                         Spacer(Modifier.height(6.dp))
                         ContinueButton(actions)
                     }
@@ -129,13 +135,13 @@ private fun NowCard(track: RemoteTrack, actions: CatalogActions) {
                     Text(track.title, fontWeight = FontWeight.Bold, fontSize = if (wide) 28.sp else 19.sp,
                         lineHeight = if (wide) 32.sp else 22.sp, letterSpacing = (-.6).sp)
                     TrackLinks(track, if (wide) CreditLayout.HOME else CreditLayout.LIST)
-                    if (!compact || !state.ownsAudio) {
+                    if (!compact || state.transfer != null) {
                         Row(Modifier.padding(top = if (wide) 16.dp else 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (state.hasPlayer && !compact) ContinueButton(actions)
-                            if (!state.ownsAudio) TextButton(onClick = actions.controls.claim,
+                            if (state.showToggle && !compact) ContinueButton(actions)
+                            if (state.transfer != null) TextButton(onClick = actions.controls.claim,
                                 enabled = state.canPlay, contentPadding = PaddingValues(0.dp)) {
-                                Text(transferLabel(state.playing, state.hasPlayer), fontSize = 13.sp, lineHeight = 17.sp)
+                                Text(state.transfer, fontSize = 13.sp, lineHeight = 17.sp)
                             }
                         }
                     }

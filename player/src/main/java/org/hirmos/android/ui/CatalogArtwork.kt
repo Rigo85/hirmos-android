@@ -26,12 +26,13 @@ internal val LocalCatalogRevision = compositionLocalOf { 0L }
 internal fun CatalogArtwork(ref: ArtworkRef?, name: String, modifier: Modifier, artist: Boolean = false, pixels: Int = 320) {
     val pool = LocalArtwork.current
     val revision = LocalCatalogRevision.current
+    val network = LocalDownloads.current?.network != false
     Box(modifier.clip(if (artist) CircleShape else RoundedCornerShape(if (pixels == 128) 6.dp else 11.dp))
         .background(Brush.linearGradient(listOf(Color(0xff393f49), Color(0xff1b1f27)))),
         contentAlignment = Alignment.Center) {
         val picture = if (ref == null) null else key(pool, ref, pixels, revision) {
             val request = remember { ArtworkKey(ref, pixels) }
-            val bitmap by produceState(pool.cached(request)) { value = pool.load(request) }
+            val bitmap by produceState(pool.cached(request), network) { if (network) value = pool.load(request) }
             bitmap
         }
         if (picture != null) Image(picture.asImageBitmap(), contentDescription = null,

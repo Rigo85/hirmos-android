@@ -17,7 +17,6 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
-import java.security.MessageDigest
 import java.util.UUID
 
 /** Device-local only. Each test has its own private files and in-memory stores. */
@@ -33,13 +32,33 @@ class OfflinePlaybackTest {
     private class Scene(val shelf: OriginalShelf, val ledger: ListeningStore, val player: ExoPlayer,
         val resolver: OriginalResolver, val local: OfflinePlayer, val view: OfflineSession) {
         val snapshot get() = checkNotNull(view.state.value.inventory)
-        suspend fun play(index: Int = 0) {
+        suspend fun play(index: Int = 0, shuffled: Boolean = false) {
             val selection = snapshot.rows(DownloadView.ALBUMS,"").single().tracks
             withContext(Dispatchers.Main) {
-                val key = requireNotNull(view.offer(selection, index))
+                val key = requireNotNull(view.offer(selection, index, shuffled))
                 local.play(checkNotNull(view.take(key)))
                 assertNull(view.take(key))
             }
+        }
+        suspend fun shuffle(enabled: Boolean, selection: List<Original> = view.state.value.queue) {
+            withContext(Dispatchers.Main) {
+                val token = requireNotNull(view.offer(selection, null, enabled))
+                local.shuffle(requireNotNull(view.take(token)))
+            }
+        }
+        suspend fun pauseAndCheckpoint(): SavedQueue {
+            main { pause() }
+            // pause() updates playWhenReady immediately. The audio thread may still acknowledge
+            // a final few milliseconds. Compare against the stopped engine before changing order.
+            var previous = -1L
+            await {
+                val position = currentPosition
+                val stopped = !playWhenReady && !isPlaying && playbackState == Player.STATE_READY && position == previous
+                previous = position
+                stopped
+            }
+            main { local.checkpoint() }
+            return ledger.restore(local.owner).also { assertEquals(previous, it.current!!.positionMs) }
         }
         suspend fun main(action: ExoPlayer.() -> Unit) = withContext(Dispatchers.Main) { player.action() }
         suspend fun await(condition: ExoPlayer.() -> Boolean) {
@@ -51,10 +70,7 @@ class OfflinePlaybackTest {
         val index = Room.inMemoryDatabaseBuilder(context,OriginalIndex::class.java).build()
         val ledger = ListeningStore(Room.inMemoryDatabaseBuilder(context,OfflineLedger::class.java).build())
         val shelf = OriginalShelf(index, root, OriginalReader { _, ref, target, _ ->
-            val sample = if (ref == rows[1].id) R.raw.signal_b else R.raw.signal_a
-            val bytes = context.resources.openRawResource(sample).use { it.readBytes() }
-            target.writeBytes(bytes)
-            Received(target.length(), MessageDigest.getInstance("SHA-256").digest(bytes).hexDigest(), "audio/wav")
+            TestAlbum.copyWave(ref == rows[1].id, target)
         })
         val source = AuthenticatedMediaSource(context, false)
         val player = withContext(Dispatchers.Main) {
@@ -124,7 +140,7 @@ class OfflinePlaybackTest {
         await { isPlaying && currentPosition > 500 }
         main { pause() }
         val marker = ledger.restore(owner)
-        assertEquals(rows.map { it.id }, marker.ids)
+        assertEquals(rows.map { it.id }, marker.order.ids)
         val initial = requireNotNull(marker.current)
         assertTrue(initial.positionMs in 350..5000)
         main { seekTo(16000); repeatMode = Player.REPEAT_MODE_ONE }
@@ -139,6 +155,112 @@ class OfflinePlaybackTest {
         val reports = ledger.db.rows().batch(owner, Long.MAX_VALUE)
         assertEquals(setOf(initial.executionId, next.executionId), reports.map { it.executionId }.toSet())
         assertTrue(reports.sumOf { it.heardMs } in 1900..8500)
+    }
+
+    @Test fun shuffleKeepsExecutionPositionAndHistoryThroughManualAndNaturalAdvance() = lab {
+        play()
+        await { isPlaying && currentPosition > 500 }
+        val initial = ledger.restore(owner).current!!
+        shuffle(true)
+        val mixed = ledger.restore(owner)
+        assertTrue(view.state.value.shuffled)
+        assertTrue(mixed.order.shuffled)
+        assertEquals(rows.map { it.id }, mixed.order.base)
+        assertEquals(mixed.order.ids, view.state.value.queue.map { it.ref })
+        assertEquals(initial.executionId, mixed.current!!.executionId)
+        assertTrue(mixed.current.positionMs >= 500)
+        main {
+            assertTrue(isPlaying)
+            assertEquals(mixed.order.ids, List(mediaItemCount) { getMediaItemAt(it).mediaId })
+            assertEquals(rows.first().id, currentMediaItem?.mediaId)
+            seekToNextMediaItem()
+        }
+        await { currentMediaItem?.mediaId == mixed.order.ids[1] && isPlaying && currentPosition > 300 }
+        main { seekTo(16_700) }
+        await { currentMediaItem?.mediaId == mixed.order.ids[2] && isPlaying && currentPosition > 250 }
+        val paused = pauseAndCheckpoint()
+        shuffle(false)
+        val normal = ledger.restore(owner)
+        assertFalse(view.state.value.shuffled)
+        assertFalse(normal.order.shuffled)
+        assertEquals(paused.current!!.copy(shuffled = false), normal.current)
+        assertEquals(mixed.order.ids.take(3), normal.order.ids.take(3))
+        main {
+            assertFalse(playWhenReady)
+            assertEquals(normal.order.ids[2], currentMediaItem?.mediaId)
+            assertEquals(paused.current.positionMs, currentPosition)
+        }
+        assertEquals(3, ledger.db.rows().batch(owner, Long.MAX_VALUE).map { it.executionId }.distinct().size)
+    }
+
+    @Test fun shuffleFromLastSongAddsOnlyTheOtherTracksWithoutRestartingOrAutoPlaying() = lab {
+        val tracks = snapshot.rows(DownloadView.ALBUMS, "").single().tracks
+        main {
+            val token = requireNotNull(view.offer(listOf(tracks[2]), 0))
+            local.play(requireNotNull(view.take(token)))
+        }
+        await { isPlaying && currentPosition > 400 }
+        main { repeatMode = Player.REPEAT_MODE_ALL }
+        val before = pauseAndCheckpoint().current!!
+        shuffle(true, tracks)
+        val mixed = ledger.restore(owner)
+        assertEquals(before.copy(shuffled = true), mixed.current)
+        assertEquals(tracks[2].ref, mixed.order.ids.first())
+        assertEquals(4, mixed.order.ids.distinct().size)
+        shuffle(false)
+        val normal = ledger.restore(owner)
+        assertEquals(before, normal.current)
+        assertEquals(listOf(2, 0, 1, 3).map { tracks[it].ref }, normal.order.ids)
+        main {
+            assertFalse(playWhenReady)
+            assertEquals(Player.REPEAT_MODE_ALL, repeatMode)
+            assertEquals(before.positionMs, currentPosition)
+            assertEquals(normal.order.ids, List(mediaItemCount) { getMediaItemAt(it).mediaId })
+        }
+    }
+
+    @Test fun shuffleRestoreKeepsExactlyTheSameUpcomingItemsAndPosition() = lab {
+        play(1)
+        await { isPlaying && currentPosition > 400 }
+        val before = pauseAndCheckpoint()
+        shuffle(true)
+        val saved = ledger.restore(owner)
+        assertEquals(before.current!!.copy(shuffled = true), saved.current)
+        assertTrue(saved.order.shuffled)
+        main { local.close() }
+        val recovered = OfflinePlayer(owner, player, resolver, shelf, ledger, view)
+        try {
+            withContext(Dispatchers.Main) { recovered.open() }
+            await { playbackState == Player.STATE_READY && !playWhenReady }
+            assertEquals(saved, ledger.restore(owner))
+            assertTrue(view.state.value.shuffled)
+            assertEquals(saved.order.ids, view.state.value.queue.map { it.ref })
+            main {
+                assertEquals(saved.current!!.positionMs, currentPosition)
+                assertEquals(saved.order.ids, List(mediaItemCount) { getMediaItemAt(it).mediaId })
+                val token = requireNotNull(view.offer(view.state.value.queue, null, false))
+                recovered.shuffle(requireNotNull(view.take(token)))
+            }
+            assertEquals(rows.map { it.id }, ledger.restore(owner).order.ids)
+        } finally { main { recovered.close() } }
+    }
+
+    @Test fun missingSelectionSkipsToTheActualShuffledSuccessor() = lab {
+        val missing = rows[2].id
+        assertTrue(shelf.localFile(owner, missing)!!.delete())
+        play(2, shuffled = true)
+        val mixed = view.state.value
+        assertTrue(mixed.shuffled)
+        assertEquals(missing, mixed.queue.first().ref)
+        val successor = mixed.queue[1].ref
+        await { isPlaying && currentPosition > 300 && currentMediaItemIndex == 1 }
+        main { pause(); assertEquals(successor, currentMediaItem?.mediaId) }
+        shuffle(false)
+        val saved = ledger.restore(owner)
+        assertEquals(successor, saved.current!!.current)
+        val history = listOf(missing, successor)
+        assertEquals(history + (rows.map { it.id } - history.toSet()), saved.order.ids)
+        assertEquals(listOf(successor), ledger.db.rows().batch(owner, Long.MAX_VALUE).map { it.reference }.distinct())
     }
 
     @Test fun skipMissingCopyEvenOnRepeatOneAndStopAfterThreeBrokenTracks() = lab {

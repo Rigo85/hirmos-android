@@ -4,6 +4,8 @@ import android.os.Bundle
 import org.hirmos.android.online.QueueChoice
 import org.hirmos.android.online.PlaybackAnchor
 import org.hirmos.android.online.RemoteTarget
+import org.hirmos.android.online.Output
+import org.hirmos.android.online.PlaybackTap
 import org.hirmos.android.network.SongChoice
 import org.hirmos.android.network.SongSection
 
@@ -17,6 +19,19 @@ internal fun RemoteTarget.toBundle() = Bundle().apply {
 
 internal fun Bundle.remoteTarget() = RemoteTarget(requireNotNull(getString("session")),
     PlaybackAnchor(getString("current"), getString("instance"), getLong("epoch", -1), getInt("attempt", -1)))
+
+internal fun PlaybackTap.toBundle() = target.toBundle().apply {
+    putString("profile", profile)
+    putString("track", track)
+    putString("status", status)
+    putString("renderer", owner)
+    putString("output", output.name)
+    pausedAt?.let { putLong("pausedAt", it) }
+}
+
+internal fun Bundle.playbackTap() = PlaybackTap(requireNotNull(getString("profile")), remoteTarget(),
+    requireNotNull(getString("track")), requireNotNull(getString("status")), getString("renderer"),
+    Output.valueOf(requireNotNull(getString("output"))), getLong("pausedAt").takeIf { containsKey("pausedAt") })
 
 /** The controller passes only the tapped occurrence and its preconditions, never a queue or credentials. */
 internal fun QueueChoice.toBundle() = Bundle().apply {

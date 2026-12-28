@@ -32,6 +32,7 @@ internal class OfflinePlayer(
     private var closed = false
     private var ended = false
     private var queue = emptyList<Original>()
+    private var order = LocalOrder(emptyList())
     private var items = emptyList<MediaItem>()
     private val failed = mutableSetOf<String>()
     private val artworkScope = MainScope()
@@ -72,7 +73,10 @@ internal class OfflinePlayer(
         shelf.recover(owner)
         val inventory = withContext(Dispatchers.IO) { shelf.inventory(owner) }
         val saved = ledger.restore(owner)
-        val usable = saved.ids.distinct().take(5000).mapNotNull { inventory.songs[it]?.takeIf { row -> row.ready } }
+        val kept = saved.order.available { id ->
+            inventory.songs[id]?.let { it.ready && it.owner == owner } == true
+        }
+        val usable = kept.ids.map(inventory.songs::getValue)
         val old = saved.current
         val index = usable.indexOfFirst { it.ref == old?.current }
         resolver.activate(owner, shelf)
@@ -80,29 +84,63 @@ internal class OfflinePlayer(
         engine.clearMediaItems()
         engine.setWakeMode(C.WAKE_MODE_LOCAL)
         engine.addListener(this)
-        if (usable.isNotEmpty()) replace(usable, index.coerceAtLeast(0), old?.takeIf { index >= 0 })
-        val message = if (usable.size != saved.ids.size) "Hay canciones de la cola que ya no están guardadas." else null
-        view.show(LocalView(LocalPhase.LOCAL, inventory, queue, message, entry))
+        if (usable.isNotEmpty()) replace(usable, kept, index.coerceAtLeast(0), old?.takeIf { index >= 0 })
+        val message = if (usable.size != saved.order.ids.size) "Hay canciones de la cola que ya no están guardadas." else null
+        view.show(LocalView(LocalPhase.LOCAL, inventory, queue, message, entry, order.shuffled))
+    }
+
+    private fun available(choice: OfflineSession.Choice): Map<String, Original>? {
+        val current = view.state.value
+        val inventory = current.inventory ?: return null
+        if (closed || current.phase != LocalPhase.LOCAL || choice.owner != owner || inventory.owner != owner ||
+            (choice.revision != null && choice.revision != current.revision) || choice.ids.size !in 1..5000 ||
+            (choice.start != null && choice.start !in choice.ids.indices) || choice.ids.toSet().size != choice.ids.size)
+            return null
+        if (choice.ids.any { ref ->
+            val row = inventory.songs[ref]
+            row == null || row.owner != owner || !row.ready || choice.entry?.contains(row) == false
+        }) {
+            view.message("Alguna canción ya no está guardada. Revisa las descargas.")
+            return null
+        }
+        return inventory.songs
+    }
+
+    private fun publish() {
+        val current = view.state.value
+        view.show(current.copy(queue = queue, shuffled = order.shuffled, revision = current.revision + 1, message = null))
     }
 
     fun play(choice: OfflineSession.Choice) {
-        val inventory = view.state.value.inventory ?: return
-        if (closed || choice.owner != owner || inventory.owner != owner ||
-            view.state.value.phase != LocalPhase.LOCAL) return
-        val available = choice.ids.map { ref ->
-            inventory.songs[ref]?.takeIf { it.owner == owner && it.ready && choice.entry?.contains(it) != false } ?: run {
-                view.message("Alguna canción ya no está guardada. Revisa las descargas.")
-                return
-            }
-        }
-        if (available.size !in 1..5000 || choice.start !in available.indices ||
-            choice.ids.toSet().size != available.size) return
-        replace(available, choice.start, null)
-        view.show(view.state.value.copy(queue = queue, message = null))
+        val songs = available(choice) ?: return
+        val next = LocalOrder.start(choice.ids, choice.start, choice.shuffled)
+        replace(next.ids.map(songs::getValue), next, if (next.shuffled) 0 else choice.start ?: 0, null)
+        publish()
         engine.play()
     }
 
-    private fun replace(rows: List<Original>, index: Int, saved: Checkpoint?) {
+    /** Only change future items. Media3 keeps the current source, buffered audio, artwork and transport. */
+    fun shuffle(choice: OfflineSession.Choice) {
+        val songs = available(choice) ?: return
+        val index = engine.currentMediaItemIndex
+        if (choice.revision == null || engine.currentMediaItem?.mediaId != order.ids.getOrNull(index)) return
+        val next = order.changeShuffle(index, choice.shuffled, choice.ids) ?: return
+        if (next == order) return
+        if (next.ids != order.ids) {
+            val first = index + 1
+            val upcoming = next.ids.drop(first).map(songs::getValue)
+            val existing = items.associateBy { it.mediaId }
+            val tail = upcoming.map { existing[it.ref] ?: resolver.item(it) }
+            engine.replaceMediaItems(first, items.size, tail)
+            queue = queue.take(first) + upcoming
+            items = items.take(first) + tail
+        }
+        order = next
+        checkpoint(newOrder = order)
+        publish()
+    }
+
+    private fun replace(rows: List<Original>, layout: LocalOrder, index: Int, saved: Checkpoint?) {
         val next = rows.map(resolver::item)
         engine.pause()
         checkpoint()
@@ -112,6 +150,7 @@ internal class OfflinePlayer(
         try {
             val keepRepeat = queue.isNotEmpty()
             queue = rows
+            order = layout
             items = next
             failed.clear()
             ended = false
@@ -122,19 +161,19 @@ internal class OfflinePlayer(
             engine.setMediaItems(items, index, saved?.positionMs?.coerceAtLeast(0) ?: 0)
             engine.prepare()
         } finally { replacing = false }
-        checkpoint(newOrder = rows.map { it.ref })
+        checkpoint(newOrder = order)
         selectArtwork()
     }
 
-    private fun record(position: Long, playing: Boolean, order: List<String>? = null) {
+    private fun record(position: Long, playing: Boolean, newOrder: LocalOrder? = null) {
         val pieces = clock.sample(position, playing, SystemClock.elapsedRealtime(), System.currentTimeMillis())
         val active = clock.execution ?: return
         if (pieces.isNotEmpty()) failed.clear()
-        ledger.save(Checkpoint(owner, active.ref, position.coerceAtLeast(0), engine.repeatMode, active.id, active.startedAt),
-            pieces, order)
+        ledger.save(Checkpoint(owner, active.ref, position.coerceAtLeast(0), engine.repeatMode, active.id, active.startedAt,
+            order.shuffled), pieces, newOrder)
     }
 
-    fun checkpoint(newOrder: List<String>? = null) {
+    fun checkpoint(newOrder: LocalOrder? = null) {
         if (closed || replacing || queue.isEmpty() || engine.currentMediaItem?.mediaId != clock.execution?.ref) return
         record(engine.currentPosition, engine.isPlaying, newOrder)
     }

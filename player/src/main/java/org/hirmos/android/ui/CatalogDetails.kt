@@ -65,7 +65,7 @@ private fun GenreLabels(genres: List<String>, actions: CatalogActions, links: Ma
     }
 }
 
-private val ShuffleIcon = outline("Shuffle") {
+internal val ShuffleIcon = outline("Shuffle") {
     moveTo(3f, 6f); lineTo(6f, 6f); lineTo(17f, 18f); lineTo(21f, 18f)
     moveTo(18f, 15f); lineTo(21f, 18f); lineTo(18f, 21f)
     moveTo(3f, 18f); lineTo(6f, 18f); lineTo(9f, 15f)

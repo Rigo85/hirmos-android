@@ -16,6 +16,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathBuilder
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import org.hirmos.android.R
 
@@ -40,7 +43,13 @@ internal fun HirmosTheme(content: @Composable () -> Unit) {
     ), content = content)
 }
 
-/** Brand placeholder for the synthetic album, not an invented music cover. */
+@Composable
+internal fun Eyebrow(text: String, maxLines: Int = 1) {
+    Text(text, color = Amber, fontSize = 10.sp, letterSpacing = 1.5.sp, lineHeight = 15.sp, fontWeight = FontWeight.Bold,
+        maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+}
+
+/** Brand placeholder when the cover is unavailable. */
 @Composable
 internal fun AlbumArtwork(modifier: Modifier = Modifier) {
     Box(modifier.clip(RoundedCornerShape(12.dp)).background(Brush.linearGradient(

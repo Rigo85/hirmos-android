@@ -14,6 +14,48 @@ class MusicLinksTest {
     private val selection = LocalSelection(Selection("owner", "album:album", "Album", "Various"), listOf(first, second))
     private val inventory = Inventory("owner", listOf(second, other, first).associateBy { it.ref }, listOf(selection))
 
+    @Test fun activeRowsFollowThePlaybackOrderAcrossAlbumAndSongLists() {
+        val queue = LocalQueueIndex(listOf(second, other, first))
+        assertTrue(queue.controls(listOf(first, second, other)))
+        assertEquals(2, queue.position(first))
+        assertEquals(0, queue.position(second))
+        assertFalse(queue.controls(listOf(first, second)))
+        assertFalse(queue.controls(listOf(first, second, other.copy(owner = "another"))))
+        assertTrue(LocalQueueIndex(listOf(second)).controls(listOf(first, second)))
+        assertFalse(LocalQueueIndex(listOf(other)).controls(listOf(first, second)))
+    }
+
+    @Test fun localReorderUsesOneTokenAndCannotBeReplayedOnAnotherQueue() {
+        val session = OfflineSession()
+        val local = LocalView(LocalPhase.LOCAL, inventory, listOf(first, second))
+        session.show(local)
+        val token = session.offer(local.queue, null, true)!!
+        assertTrue(session.take(token)!!.shuffled)
+        assertNull(session.take(token))
+        val stale = session.offer(local.queue, null, true)!!
+        session.show(local.copy(revision = 1))
+        assertNull(session.take(stale))
+        assertNull(session.offer(listOf(other.copy(owner = "someone-else")), null, true))
+    }
+
+    @Test fun downloadsOfferOnlyReadyLocalMembersAndKeepTheSelectedTrack() {
+        val partial = first.copy(ref = "p", state = FileState.PAUSED)
+        val list = listOf(partial, first, second, first.copy(owner = "other"))
+        val album = LocalRow("album", "Album", "Artist", list)
+        val selected = album.playable(DownloadView.ALBUMS, "owner")!!
+        assertEquals(listOf(first, second), selected.tracks)
+        assertEquals(1, selected.indexOf(second))
+        assertNull(selected.indexOf(partial))
+        assertEquals(source, selected.group)
+        assertNull(album.playable(DownloadView.ALBUMS, "unrelated"))
+        assertNull(album.copy(tracks = listOf(first, other)).playable(DownloadView.ALBUMS, "owner"))
+        assertNull(album.copy(id = "artist").playable(DownloadView.ARTISTS, "owner"))
+        val song = inventory.rows(DownloadView.SONGS, "Second").single().playable(DownloadView.SONGS, "owner")!!
+        assertEquals(SavedGroup("b", false, single = true), song.group)
+        assertEquals(listOf(second), song.tracks)
+        assertEquals(source, inventory.rows(DownloadView.SAVES, "").single().playable(DownloadView.SAVES, "owner")!!.group)
+    }
+
     @Test fun albumKeepsItsOrderAndGuestEvenIfAnIndividualTrackWasSavedFirst() {
         val album = inventory.linkedGroup(MusicEntity.ALBUM, "album")!!
         assertEquals(listOf(first, second), album.tracks)
@@ -62,6 +104,64 @@ class MusicLinksTest {
         assertEquals(listOf(second), inventory.rows(DownloadView.SONGS, "Second").single().tracks)
         assertEquals(listOf(other, first), inventory.linkedGroup(MusicEntity.ARTIST, "artist")!!.tracks)
         assertEquals(listOf(second), inventory.linkedGroup(MusicEntity.ARTIST, "guest")!!.tracks)
+    }
+
+    @Test fun oneHitSelectsTheFullAlbumAndIgnoresAccentsOnlyDuringSearch() {
+        val tagged = first.copy(artist = "Björk")
+        val alt = other.copy(artist = "Bjork", artistId = "another")
+        val plan = selection.copy(songs = listOf(tagged, second))
+        val library = DeviceLibrary(Inventory("owner", listOf(second, alt, tagged).associateBy { it.ref }, listOf(plan)))
+        val hit = library.rows(DownloadView.ALBUMS, "SECOND").single()
+        assertEquals("1 coincidencia · 2 canciones", hit.subtitle)
+        assertEquals(listOf(tagged, second), hit.tracks)
+        assertEquals(hit.tracks, library.link(MusicEntity.ALBUM, hit.id)?.tracks)
+        assertEquals(setOf("artist", "another"), library.rows(DownloadView.ARTISTS, "bjork").map { it.id }.toSet())
+        assertEquals(listOf(tagged), library.link(MusicEntity.ARTIST, "artist")!!.tracks)
+        assertEquals(listOf(second), library.rows(DownloadView.SONGS, "second").single().tracks)
+    }
+
+    @Test fun artistWithOnlyAlbumCreditOpensTheirReleasesWithoutClaimingGuests() {
+        val plan = selection.copy(info = selection.info.copy(albumArtistId = "band"))
+        val library = DeviceLibrary(inventory.copy(selections = listOf(plan)))
+        val artist = library.link(MusicEntity.ARTIST, "band")!!
+        assertEquals("Various", artist.title)
+        assertTrue(artist.tracks.isEmpty())
+        assertEquals(first, artist.image)
+        assertEquals(listOf(first, second), artist.albums.single().tracks)
+        assertEquals("band", library.rows(DownloadView.ALBUMS, "Various").single().albumCredit?.albumArtistId)
+        assertTrue(library.link(MusicEntity.ARTIST, "guest")!!.albums.isEmpty())
+        assertNull(inventory.linkedGroup(MusicEntity.ARTIST, "Various"))
+        assertNull(inventory.linkedGroup(MusicEntity.ALBUM, "album")!!.albumCredit?.albumArtistId)
+    }
+
+    @Test fun totalsRequireTheSelectionAndNeverHideAnExtraCopy() {
+        val paused = first.copy(state = FileState.PAUSED)
+        val partial = inventory.copy(songs = mapOf(first.ref to paused, second.ref to second),
+            selections = listOf(selection.copy(songs = listOf(paused, second))))
+        assertEquals("1 de 2 canciones guardadas", partial.linkedGroup(MusicEntity.ALBUM, "album")!!.savedCount)
+        val extra = other.copy(albumId = first.albumId)
+        val changed = partial.copy(songs = partial.songs + (extra.ref to extra))
+        val group = changed.linkedGroup(MusicEntity.ALBUM, "album")!!
+        assertNull(group.total)
+        assertEquals(listOf(second, extra), group.tracks)
+        assertEquals("2 canciones guardadas", group.savedCount)
+        val foreign = selection.copy(info = selection.info.copy(owner = "wrong", albumArtistId = "foreign"))
+        val isolated = DeviceLibrary(inventory.copy(selections = listOf(foreign)))
+        assertNull(isolated.link(MusicEntity.ARTIST, "foreign"))
+        assertNull(isolated.link(MusicEntity.ALBUM, "album")!!.total)
+        assertTrue(isolated.rows(DownloadView.SAVES, "").isEmpty())
+    }
+
+    @Test fun singleCopyNeedsTheExactOriginalAndItsProfile() {
+        val session = OfflineSession()
+        session.show(LocalView(LocalPhase.STANDARD))
+        val single = SavedGroup(first.ref, isAlbum = false, single = true)
+        assertNull(session.offerFromCatalog(inventory, listOf(first, second), 0, single))
+        assertNull(session.offerFromCatalog(inventory, listOf(other), 0, single))
+        val token = session.offerFromCatalog(inventory, listOf(first), 0, single)!!
+        assertNull(session.takeForEntry(token, "other"))
+        assertEquals(listOf(first.ref), session.takeForEntry(token, "owner")!!.ids)
+        assertNull(session.takeForEntry(token, "owner"))
     }
 
     @Test fun missingIdsIdenticalNamesAndUnavailableFilesNeverResolveByText() {

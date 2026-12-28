@@ -8,6 +8,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.hirmos.android.network.AccessRecord
 import org.hirmos.android.network.OnlineFailure
+import org.hirmos.android.network.RemoteAlbum
 import java.io.File
 import java.util.UUID
 
@@ -35,6 +36,7 @@ internal class DownloadController(
     internal val shelf: OriginalShelf = OriginalShelf(OriginalIndex.open(app),
         File(app.noBackupFilesDir, "originals"), OriginalTransport(org.hirmos.android.BuildConfig.ALLOW_LAB_HTTP)),
     private val assets: AssetReader? = null,
+    private val albumReader: (suspend (AccessRecord, String) -> RemoteAlbum)? = null,
 ) {
     private val mutable = MutableStateFlow(Downloads())
     val state = mutable.asStateFlow()
@@ -50,6 +52,7 @@ internal class DownloadController(
     init {
         scope.launch {
             access.collect { credential ->
+                updating?.cancel()
                 cancelAssets()
                 val old = run
                 if (old != null && old.access !== credential) stop(old)
@@ -82,6 +85,7 @@ internal class DownloadController(
     private val preparing = Mutex()
     private val retry = mutableMapOf<String, Long>()
     private var preparation: Job? = null
+    private var updating: Job? = null
 
     fun cancelAssets() {
         preparation?.cancel()
@@ -139,6 +143,57 @@ internal class DownloadController(
         }
         preparation = task
         task.start()
+    }
+
+    /** Only invoked by the owner, never by opening a detail or resuming a download. */
+    fun updateCredits() {
+        val fetch = albumReader ?: return
+        val before = state.value
+        val auth = access.value ?: return
+        val owner = auth.ownerKey()
+        if (!before.enabled || before.owner != owner || before.preparing) return
+        val missing = before.inventory?.selections.orEmpty().map { it.info }.filter { it.owner == owner && it.needsCredit }
+        if (missing.isEmpty()) return
+        if ((retry[owner] ?: 0L) > SystemClock.elapsedRealtime()) {
+            mutable.value = before.copy(notice = "Espera un momento para volver a actualizar las fichas.")
+            return
+        }
+        mutable.value = before.copy(busy = true, notice = "Actualizando fichas…")
+        updating = scope.launch {
+            var changed = 0
+            var note: String? = null
+            try {
+                for (plan in missing) {
+                    ensureActive()
+                    if (access.value !== auth) return@launch
+                    if (auth.session.expiresAt <= System.currentTimeMillis()) throw OnlineFailure(OnlineFailure.Kind.SESSION)
+                    val album = fetch(auth, requireNotNull(plan.albumId))
+                    ensureActive()
+                    if (access.value !== auth) return@launch
+                    val filled = withContext(Dispatchers.IO) {
+                        ensureActive()
+                        access.value === auth && auth.session.expiresAt > System.currentTimeMillis() &&
+                            shelf.fillCredit(owner, plan, album)
+                    }
+                    if (filled) changed++
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: OnlineFailure) {
+                retry[owner] = SystemClock.elapsedRealtime() + maxOf(e.retryAfterMs, 15_000L)
+                note = e.userMessage
+            } catch (_: Exception) { note = Problem.STORAGE.text }
+            if (access.value !== auth) return@launch
+            try {
+                val updated = withContext(Dispatchers.IO) { shelf.inventory(owner) }
+                val summary = "Fichas actualizadas · $changed de ${missing.size}"
+                if (access.value === auth) mutable.value = state.value.copy(inventory = updated, busy = false,
+                    notice = note?.let { "$summary. $it" } ?: if (changed == missing.size) summary
+                        else "$summary. Hay créditos sin identificar o que han cambiado.")
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (access.value === auth) mutable.value = state.value.copy(busy = false, notice = Problem.STORAGE.text)
+            }
+        }
     }
 
     fun verify() {
@@ -275,6 +330,7 @@ internal class DownloadController(
 
     /** Called after revoking the in-memory credential. Wait until the writer has actually stopped. */
     suspend fun quiesce() {
+        updating?.cancelAndJoin()
         cancelAssets()
         preparing.withLock { }
         val active = run

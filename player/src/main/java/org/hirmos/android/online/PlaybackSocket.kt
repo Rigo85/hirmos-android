@@ -10,7 +10,7 @@ import io.socket.thread.EventThread
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.StateFlow
 import okhttp3.Cookie
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -80,21 +80,29 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
     private val terminal: (String) -> Unit,
     private val ackTimeoutMs: Long = 4000,
     private val metrics: PlaybackMetrics? = null,
+    private val route: StateFlow<Long?>? = null,
+    private val checkServer: () -> Unit = {},
 ) : PlaybackTransport {
     private val timing = metrics?.control
     private val mutable = MutableStateFlow(SocketStatus.CONNECTING)
     override val status = mutable.asStateFlow()
-    override var connectionId = 0L
+    @Volatile override var connectionId = 0L
         private set
     override var recoverableClose = false
         private set
     @Volatile private var closed = false
     private var budget: Job? = null
+    private var routes: Job? = null
+    private fun reachable() = route == null || route.value != null
     private val server = ServerAddress.parse(access.server, allowLabHttp)
     private val cookie = requireNotNull(access.cookie?.let { Cookie.parse(server.url, it) })
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false).connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS).writeTimeout(5, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            if (!reachable()) throw java.io.IOException("No default network")
+            chain.proceed(chain.request())
+        }
         .addNetworkInterceptor { chain ->
             val started = clock.monotonic()
             chain.proceed(chain.request()).also { response ->
@@ -117,7 +125,7 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
             .setAuth(auth).build().apply { callFactory = client; webSocketFactory = PlaybackWebSockets(client, timing) }
         socket = IO.socket(URI.create(server.origin), options)
         socket.on(Socket.EVENT_CONNECT) { scope.launch {
-            if (!closed) {
+            if (!closed && reachable()) {
                 connectionId++
                 mutable.value = SocketStatus.CONNECTED
                 // A transport handshake alone does not restore the player's queue.
@@ -137,14 +145,20 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
                     else -> PlaybackMetrics.Channel.OTHER
                 })
                 log("disconnected")
-                if (reason == "io server disconnect") fail("El servidor cerró el acceso de reproducción.") else startBudget()
+                if (reason == "io server disconnect") fail("El servidor cerró el acceso de reproducción.") else {
+                    if (reachable()) checkServer()
+                    startBudget()
+                }
             }
         } }
         socket.on(Socket.EVENT_CONNECT_ERROR) { args -> scope.launch {
             if (!closed) {
                 mutable.value = SocketStatus.DISCONNECTED; log("connect_error")
                 when (val category = failureCategory(args.firstOrNull())) {
-                    null -> startBudget()
+                    null -> {
+                        if (reachable()) checkServer()
+                        startBudget()
+                    }
                     else -> {
                         metrics?.channel(category)
                         fail(when (category) {
@@ -169,7 +183,7 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
         for (name in listOf("playback:snapshot", "playback:state")) socket.on(name) { args ->
             val value = args.firstOrNull() as? JSONObject
             if (value != null && name == "playback:snapshot") timing?.decoded(value, ack = false)
-            scope.launch { if (!closed) {
+            scope.launch { if (!closed && reachable() && mutable.value == SocketStatus.CONNECTED) {
                 if (value != null) snapshot(value) else fail("El servidor envió un estado incompatible.")
             } }
         }
@@ -190,7 +204,23 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
                 }
             }
         } }
-        startBudget(); socket.connect()
+        startBudget()
+        if (route == null) socket.connect()
+        else routes = scope.launch {
+            var first = true
+            route.collect { handle ->
+                if (closed) return@collect
+                if (handle == null) {
+                    mutable.value = SocketStatus.DISCONNECTED
+                    socket.disconnect()
+                    startBudget()
+                } else if (status.value != SocketStatus.CONNECTED) {
+                    if (!first) delay(350)
+                    if (!closed && route.value == handle && status.value != SocketStatus.CONNECTED) socket.connect()
+                }
+                first = false
+            }
+        }
     }
     override fun queueAccepted(connection: Long) {
         if (!closed && connection == connectionId && status.value == SocketStatus.CONNECTED) budget?.cancel()
@@ -211,16 +241,16 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
     }
     private fun fail(message: String) { close(); terminal(message) }
     override fun sync() {
-        EventThread.exec { if (!closed && socket.connected()) socket.emit("playback:sync", JSONObject().put("lastRevision", JSONObject.NULL)) }
+        EventThread.exec { if (!closed && reachable() && socket.connected()) socket.emit("playback:sync", JSONObject().put("lastRevision", JSONObject.NULL)) }
     }
     override suspend fun deliver(command: PlaybackCommand): JSONObject? = withTimeoutOrNull(12_000) {
+        val issuedOn = connectionId
         for (attempt in 1..2) {
-            val connected = withTimeoutOrNull(4000) { status.first { it == SocketStatus.CONNECTED || it == SocketStatus.CLOSED } }
-            if (connected == SocketStatus.CLOSED || closed) return@withTimeoutOrNull null
-            if (connected != SocketStatus.CONNECTED) continue
+            if (closed || !reachable() || status.value != SocketStatus.CONNECTED || issuedOn != connectionId)
+                return@withTimeoutOrNull null
             val result = CompletableDeferred<JSONObject?>()
             EventThread.exec {
-                if (closed || !socket.connected() || !result.isActive) result.complete(null)
+                if (closed || !reachable() || !socket.connected() || issuedOn != connectionId || !result.isActive) result.complete(null)
                 else socket.emit(command.event, arrayOf(JSONObject(command.body)), object : AckWithTimeout(ackTimeoutMs) {
                     override fun onSuccess(vararg args: Any?) {
                         val reply = args.firstOrNull() as? JSONObject
@@ -235,6 +265,7 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
             val reply = try { withTimeoutOrNull(ackTimeoutMs + 100) { result.await() } }
                 finally { result.cancel() }
             if (reply != null) return@withTimeoutOrNull reply
+            if (reachable()) checkServer()
             log("ack_timeout_$attempt")
             if (attempt == 1) delay(250L + kotlin.random.Random.nextLong(250))
         }
@@ -242,7 +273,7 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
     }
     override fun close() {
         if (closed) return
-        closed = true; budget?.cancel(); mutable.value = SocketStatus.CLOSED
+        closed = true; routes?.cancel(); budget?.cancel(); mutable.value = SocketStatus.CLOSED
         socket.io().off(Manager.EVENT_RECONNECT_ATTEMPT)
         socket.io().off(Manager.EVENT_RECONNECT_FAILED)
         socket.off(); socket.disconnect()

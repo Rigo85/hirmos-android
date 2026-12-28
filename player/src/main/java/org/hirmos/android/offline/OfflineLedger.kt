@@ -9,11 +9,13 @@ import java.util.concurrent.Executors
 
 /** Scoped to an origin and account. Removing an original must not remove facts already heard. */
 @Entity(tableName = "queue_entries", primaryKeys = ["owner", "position"])
-internal data class QueueEntry(val owner: String, val position: Int, val reference: String)
+internal data class QueueEntry(val owner: String, val position: Int, val reference: String,
+    @ColumnInfo(defaultValue = "-1") val basePosition: Int = -1)
 
 @Entity(tableName = "checkpoints")
 internal data class Checkpoint(@PrimaryKey val owner: String, val current: String,
-    val positionMs: Long, val repeatMode: Int, val executionId: String, val startedAt: Long?)
+    val positionMs: Long, val repeatMode: Int, val executionId: String, val startedAt: Long?,
+    @ColumnInfo(defaultValue = "0") val shuffled: Boolean = false)
 
 @Entity(tableName = "listens", primaryKeys = ["owner", "id"], indices = [Index("owner", "held", "retryAt")])
 internal data class PendingListen(val owner: String, val id: String, val executionId: String, val reference: String,
@@ -31,7 +33,7 @@ internal data class DeliveryLimit(@PrimaryKey val owner: String, val until: Long
 @Dao
 internal interface LedgerDao {
     @Query("SELECT * FROM checkpoints WHERE owner = :owner") fun cursor(owner: String): Checkpoint?
-    @Query("SELECT reference FROM queue_entries WHERE owner = :owner ORDER BY position") fun queue(owner: String): List<String>
+    @Query("SELECT * FROM queue_entries WHERE owner = :owner ORDER BY position") fun queue(owner: String): List<QueueEntry>
     @Upsert fun write(point: Checkpoint)
     @Query("DELETE FROM queue_entries WHERE owner = :owner") fun clearQueue(owner: String)
     @Insert fun insert(items: List<QueueEntry>)
@@ -51,7 +53,8 @@ internal interface LedgerDao {
     @Query("SELECT count(*) FROM listens WHERE owner = :owner AND held IS NOT NULL") fun held(owner: String): Int
 }
 
-@Database(entities = [QueueEntry::class, Checkpoint::class, PendingListen::class, DeliveryLimit::class], version = 1, exportSchema = true)
+@Database(entities = [QueueEntry::class, Checkpoint::class, PendingListen::class, DeliveryLimit::class], version = 2, exportSchema = true,
+    autoMigrations = [AutoMigration(from = 1, to = 2)])
 internal abstract class OfflineLedger : RoomDatabase() {
     abstract fun rows(): LedgerDao
     companion object {
@@ -60,7 +63,7 @@ internal abstract class OfflineLedger : RoomDatabase() {
     }
 }
 
-internal data class SavedQueue(val ids: List<String>, val current: Checkpoint?)
+internal data class SavedQueue(val order: LocalOrder, val current: Checkpoint?)
 internal data class ReportStatus(val owner: String, val pending: Int, val held: Int, val warning: String? = null)
 
 /** Single process-long writer. A service restart always observes the previous service's pending writes. */
@@ -71,7 +74,7 @@ internal class ListeningStore(internal val db: OfflineLedger) {
     val status = reports.asStateFlow()
     private val rows get() = db.rows()
     private val waiting = LinkedHashMap<String, PendingListen>()
-    private val pendingOrder = mutableMapOf<String, List<String>>()
+    private val pendingOrder = mutableMapOf<String, LocalOrder>()
     private val pendingPoints = mutableMapOf<String, Checkpoint>()
     private val overflow = mutableSetOf<String>()
 
@@ -88,7 +91,8 @@ internal class ListeningStore(internal val db: OfflineLedger) {
                 db.runInTransaction {
                     if (order != null) {
                         rows.clearQueue(owner)
-                        rows.insert(order.mapIndexed { i, id -> QueueEntry(owner, i, id) })
+                        val positions = order.base.withIndex().associate { it.value to it.index }
+                        rows.insert(order.ids.mapIndexed { i, id -> QueueEntry(owner, i, id, positions.getValue(id)) })
                     }
                     if (point != null) rows.write(point)
                     if (staged.isNotEmpty()) rows.save(staged)
@@ -104,7 +108,7 @@ internal class ListeningStore(internal val db: OfflineLedger) {
         }
     }
 
-    fun save(point: Checkpoint, reports: List<Heard>, newOrder: List<String>? = null) {
+    fun save(point: Checkpoint, reports: List<Heard>, newOrder: LocalOrder? = null) {
         scope.launch {
             pendingPoints[point.owner] = point
             if (newOrder != null) pendingOrder[point.owner] = newOrder
@@ -117,7 +121,17 @@ internal class ListeningStore(internal val db: OfflineLedger) {
     }
     suspend fun restore(owner: String): SavedQueue = withContext(io) {
         persist(owner)
-        SavedQueue(pendingOrder[owner] ?: rows.queue(owner), pendingPoints[owner] ?: rows.cursor(owner))
+        val cursor = pendingPoints[owner] ?: rows.cursor(owner)
+        val order = pendingOrder[owner] ?: run {
+            val entries = rows.queue(owner)
+            val ids = entries.map { it.reference }
+            // Rows migrated from v1 have -1, so the actual stored order is their only known base.
+            val indexed = entries.sortedBy { it.basePosition }
+            val base = if (indexed.indices.all { indexed[it].basePosition == it })
+                indexed.map { it.reference } else ids
+            LocalOrder(ids, base, cursor?.shuffled == true)
+        }
+        SavedQueue(order, cursor)
     }
     suspend fun refresh(owner: String) = withContext(io) { persist(owner) }
     suspend fun warn(owner: String, message: String) = withContext(io) {

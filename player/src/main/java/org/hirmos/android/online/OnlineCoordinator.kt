@@ -45,6 +45,7 @@ class OnlineCoordinator(
     private data class PendingEnd(val state: PlaybackSnapshot, val deadline: Long, val timer: Job)
     private var pendingEnd: PendingEnd? = null
     private var synchronizedConnection: Long? = null
+    private var refreshedLease: RemoteTarget? = null
     private var pauseRequested = false
     private var pendingPause = false
     private var pendingControl: Triple<PlaybackAnchor, String, Long?>? = null
@@ -207,16 +208,48 @@ class OnlineCoordinator(
         pendingSelection = null
         projection.mutable.value = projection.state.value.copy(replaceQueueRevision = null, message = null)
     }
-    fun claim() {
+    // Never turn a delayed tap into a command for the renderer that happens to be active now.
+    // Progress and revision-only heartbeats do not change a tap's destination.
+    private fun matches(tap: PlaybackTap, state: PlaybackSnapshot? = current): Boolean =
+        state != null && projection.state.value.copy(snapshot = state, connected = connected, ownsAudio = owns(state),
+            remote = remoteTarget(state), recoverableLease = canRecover(state)).tap(projection.profile) == tap
+
+    private fun canRecover(state: PlaybackSnapshot?) = state?.owner == deviceId && !owns(state) &&
+        clock.remaining(state.expiresAt) > 0
+
+    internal fun tapped(tap: PlaybackTap, action: String, position: Long? = null) {
+        val localPause = tap.output == Output.LOCAL && action == "pause"
+        if (!matches(tap) || !connected && !localPause ||
+            (work?.isActive == true && tap.output != Output.LOCAL)) {
+            update(message = "Cambió la reproducción o sigue ocupada. Revisa dónde está sonando.")
+            return
+        }
+        when {
+            tap.output == Output.REFRESH && action == "claim" -> transport.sync()
+            action == "claim" && tap.output in setOf(Output.REMOTE, Output.RECOVER) -> claim(tap)
+            tap.output == Output.FREE && action == "play" -> {
+                execute(userIntent = true, expected = tap.target.anchor, tap = tap) { before ->
+                    PlaybackCommand.create("control", before) {
+                        put("action", "play"); put("reason", "user"); put("anchor", before.anchor.json())
+                    }
+                }
+            }
+            action != "claim" && tap.output in setOf(Output.LOCAL, Output.REMOTE) ->
+                control(action, position, tap.target.takeIf { tap.output == Output.REMOTE }, tap)
+            else -> update(message = "Revisa la reproducción antes de continuar.")
+        }
+    }
+
+    internal fun claim(tap: PlaybackTap? = null) {
         if (!connected) {
             metrics?.claim(PlaybackMetrics.Claim.UNAVAILABLE)
             if (!stopped) update(connected = false, message = "Vuelve a conectar antes de tomar el control.")
             return
         }
         if (owns() || work?.isActive == true) return
-        execute(userIntent = true) { PlaybackCommand.create("claim", it) }
+        execute(userIntent = true, tap = tap) { PlaybackCommand.create("claim", it) }
     }
-    fun control(action: String, position: Long? = null, remote: RemoteTarget? = null) {
+    internal fun control(action: String, position: Long? = null, remote: RemoteTarget? = null, tap: PlaybackTap? = null) {
         require(action in setOf("play", "pause", "next", "previous", "seek", "retry"))
         if (remote != null) {
             if (!connected || remoteTarget() != remote || work?.isActive == true) {
@@ -250,7 +283,7 @@ class OnlineCoordinator(
         if (action == "next" && remote == null && connected) metrics?.manualNext()
         // A remote Play is a command to the current renderer. It never authorizes
         // this audio engine, even if the lease expires while the ACK is in flight.
-        execute(userIntent = remote == null && action in setOf("play", "retry"), remote = remote) { before ->
+        execute(userIntent = remote == null && action in setOf("play", "retry"), remote = remote, tap = tap) { before ->
             PlaybackCommand.create("control", before) {
                 put("action", action); put("reason", "user"); put("anchor", before.anchor.json())
                 val actual = when {
@@ -346,7 +379,7 @@ class OnlineCoordinator(
 
     private fun execute(userIntent: Boolean = false, expected: PlaybackAnchor? = null, transition: Boolean = false,
         timeoutMs: Long = 12_000, reporting: Boolean = false,
-        remote: RemoteTarget? = null,
+        remote: RemoteTarget? = null, tap: PlaybackTap? = null,
         build: (PlaybackSnapshot) -> PlaybackCommand) {
         if (stopped || blocked || work?.isActive == true) { if (transition) guard.release(); return }
         val before = current
@@ -354,6 +387,7 @@ class OnlineCoordinator(
             update(message = "Esperando conexión con el servidor."); if (transition) guard.release(); return
         }
         if (expected != null && before.anchor != expected) { if (transition) guard.release(); return }
+        val connection = transport.connectionId
         if (userIntent) pauseRequested = false
         if (reporting) update(busy = true, reporting = true) else update(busy = true, message = null)
         work = scope.launch {
@@ -361,6 +395,11 @@ class OnlineCoordinator(
                 withTimeout(timeoutMs) {
                     var basis: PlaybackSnapshot = before
                     for (logicalAttempt in 0..1) {
+                        if (tap != null && (!connected || connection != transport.connectionId ||
+                                !matches(tap) || !matches(tap, basis))) {
+                            update(message = "La reproducción cambió. Vuelve a intentarlo.")
+                            return@withTimeout
+                        }
                         if (remote != null && (!connected || remoteTarget() != remote || remoteTarget(basis) != remote)) {
                             update(message = "Cambió la reproducción en el otro dispositivo.")
                             return@withTimeout
@@ -394,9 +433,16 @@ class OnlineCoordinator(
                             if (!pendingPause && acknowledged.getString("status") == "paused" &&
                                 ((command.event == "playback:control" && sent.optString("action") == "pause") ||
                                     (command.event == "playback:update" && sent.optString("status") == "paused"))) pauseRequested = false
-                            if (userIntent && next.owner == deviceId && !pauseRequested &&
+                            // Duplicate ACKs can contain a newer session snapshot. A free Play can
+                            // grant exactly the next epoch for this occurrence, never another one.
+                            val resumed = tap?.output != Output.FREE || (connected && connection == transport.connectionId &&
+                                next.session == before.session && next.track == before.track &&
+                                next.anchor == before.anchor.copy(epoch = before.anchor.epoch + 1) &&
+                                next.status == "playing" && next.phase !in setOf("blocked", "error", "awaiting_interaction"))
+                            if (userIntent && resumed && next.owner == deviceId && !pauseRequested &&
                                 next.session == acknowledged.getString("sessionId") &&
                                 next.anchor.epoch == acknowledged.getLong("leaseEpoch") &&
+                                next.anchor.attempt == acknowledged.optInt("attempt", 0) &&
                                 next.anchor.item == acknowledged.optString("currentQueueItemId") &&
                                 next.anchor.instance == acknowledged.optString("playbackInstanceId")) permitEpoch = next.anchor.epoch
                             if (command.event == "playback:select-context") pendingSelection = null
@@ -410,7 +456,7 @@ class OnlineCoordinator(
                             update(message = "La cola tiene cambios manuales. Confirma si quieres reemplazarla."); return@withTimeout
                         }
                         // Only a version-only conflict of the same execution/queue can be rebased once.
-                        if (command.event != "playback:queue-edit" && logicalAttempt == 0 && error.isNullOrEmpty() && next.session == before.session &&
+                        if (tap?.output != Output.FREE && command.event != "playback:queue-edit" && logicalAttempt == 0 && error.isNullOrEmpty() && next.session == before.session &&
                             next.anchor == before.anchor && next.queueRevision == before.queueRevision &&
                             (!transition || (owns(next) && !pauseRequested && next.status == "playing" &&
                                 next.repeat == before.repeat && next.phase !in setOf("error", "blocked")))) { basis = next; continue }
@@ -535,6 +581,14 @@ class OnlineCoordinator(
         resumePendingEnd()
         if (!owns(state)) {
             discardPrediction()
+            if (connected && state.owner != null && clock.remaining(state.expiresAt) == 0L) {
+                val expired = RemoteTarget(state.session, state.anchor)
+                if (expired != refreshedLease) {
+                    refreshedLease = expired
+                    transport.sync()
+                    update()
+                }
+            } else refreshedLease = null
             if (loaded != null) { permitEpoch = null; loading?.cancel(); loaded = null; guard.release(); audio.clear()
                 update(message = "El control local terminó. Puedes volver a tomarlo aquí.") }
             else {
@@ -576,7 +630,7 @@ class OnlineCoordinator(
         val remote = remoteTarget()
         projection.mutable.value = projection.state.value.copy(active = !stopped, busy = busy, connected = connected, reporting = reporting,
             connecting = active && !connected, recoverable = blocked && transport.recoverableClose,
-            snapshot = current, ownsAudio = owns(), playing = owns() && audio.playing,
+            snapshot = current, ownsAudio = owns(), playing = owns() && audio.playing, recoverableLease = canRecover(current),
             remote = remote, positionMs = displayPosition(current, remote, connected), message = message)
         changed()
     }

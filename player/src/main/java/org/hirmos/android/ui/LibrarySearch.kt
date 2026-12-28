@@ -22,11 +22,12 @@ internal fun songCount(count: Int) = if (count == 1) "1 canción" else "$count c
 internal fun albumCount(count: Int) = if (count == 1) "1 álbum" else "$count álbumes"
 
 internal data class CatalogPlayback(val track: String?, val playing: Boolean, val canPlay: Boolean,
-    val current: RemoteTrack?, val ownsAudio: Boolean, val hasPlayer: Boolean, val canToggle: Boolean)
+    val current: RemoteTrack?, val transfer: String?, val showToggle: Boolean, val canToggle: Boolean,
+    val lastPosition: Long? = null)
 internal class CatalogControls(val play: (RemoteTrack) -> Unit, val album: (String, Boolean) -> Unit,
     val list: (SongChoice) -> Unit, val single: (String) -> Unit, val toggle: (Boolean) -> Unit, val claim: () -> Unit)
 internal class CatalogActions(val repository: OnlineRepository, val enabled: Boolean,
-    val playback: CatalogPlayback, val controls: CatalogControls)
+    val playback: CatalogPlayback, val controls: CatalogControls, val navigation: MusicNavigation)
 
 @Composable
 internal fun CatalogTitle(label: String, name: String) {
@@ -82,12 +83,13 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
         val focused = track.id == focus
         val playing = current && actions.playback.playing
         val album = albumId ?: track.albumId
-        val preview = album != null && LocalDownloads.current?.network == false
+        val device = LocalDownloads.current
         val onAlbum = albumId != null
         val numbered = source?.second == SongSection.POPULAR || source?.second == SongSection.RECENT || metrics != null
-        val toggle = onAlbum && current && actions.playback.hasPlayer && (!focused || playing)
-        val pause = !preview && toggle && playing
-        val enabled = if (preview) actions.enabled else if (toggle) actions.playback.canToggle else actions.playback.canPlay
+        val toggle = onAlbum && current && (actions.playback.showToggle || actions.playback.transfer != null)
+        val pause = toggle && playing && actions.playback.canToggle
+        val preview = !pause && album != null && device != null && (device.browsingLocal || !device.network)
+        val enabled = if (preview) actions.navigation.enabled else if (toggle) actions.playback.canToggle else actions.playback.canPlay
         val label = when {
             preview -> "Ver descarga de"
             pause -> "Pausar"
@@ -96,7 +98,7 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
         }
         val play = {
             when {
-                preview -> actions.repository.openAlbum(album, track.id)
+                preview -> actions.navigation.album(album, track.id)
                 toggle -> actions.controls.toggle(playing)
                 onAlbum -> actions.controls.play(track.copy(albumId = albumId))
                 source != null -> actions.controls.list(SongChoice(source.first, source.second, index, track.id, tracks.size))
@@ -116,8 +118,8 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
             }
             val link = when {
                 onAlbum || album == null -> Modifier.clickable(enabled = enabled, onClick = play)
-                else -> Modifier.clickable(enabled = actions.enabled, onClickLabel = "Abrir en el álbum") {
-                    actions.repository.openAlbum(album, track.id)
+                else -> Modifier.clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir en el álbum") {
+                    actions.navigation.album(album, track.id)
                 }
             }
             Column(Modifier.weight(1f).heightIn(min = 52.dp).padding(end = 6.dp, top = 5.dp, bottom = 5.dp),
@@ -140,8 +142,8 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
 internal fun LazyListScope.albumGrid(albums: List<RemoteAlbum>, actions: CatalogActions, columns: Int,
     prefix: String = "albums", showFacts: Boolean = true) {
     grid(albums, columns, prefix) { album ->
-        val open = Modifier.clickable(enabled = actions.enabled, onClickLabel = "Abrir álbum") {
-            actions.repository.openAlbum(album.id)
+        val open = Modifier.clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir álbum") {
+            actions.navigation.album(album.id)
         }
         Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
             Column(Modifier.fillMaxWidth().then(open)) {
@@ -160,8 +162,8 @@ internal fun LazyListScope.albumGrid(albums: List<RemoteAlbum>, actions: Catalog
 
 internal fun LazyListScope.artistGrid(artists: List<ArtistCard>, actions: CatalogActions, columns: Int) {
     grid(artists, columns, "artists") { artist ->
-        Column(Modifier.fillMaxWidth().clickable(enabled = actions.enabled, onClickLabel = "Abrir artista") {
-            actions.repository.openArtist(artist)
+        Column(Modifier.fillMaxWidth().clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir artista") {
+            actions.navigation.open(MusicEntity.ARTIST, artist.id)
         }.padding(bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             CatalogArtwork(artist.cover, artist.name, Modifier.fillMaxWidth(.85f).aspectRatio(1f), artist = true)
             Text(artist.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2,

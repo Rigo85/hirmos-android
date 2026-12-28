@@ -11,15 +11,18 @@ class PlaybackModeStore(context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "hirmos-playback-mode"))
     internal data class Mode(val online: Boolean = false, val owner: String? = null)
     internal suspend fun read(): Mode = withContext(Dispatchers.IO) {
-        val mode = try { file.openRead().use { it.bufferedReader().readText() } } catch (_: FileNotFoundException) { "lab" }
-        when {
-            mode == "lab" -> Mode()
+        decode(try { file.openRead().use { it.bufferedReader().readText() } } catch (_: FileNotFoundException) { null })
+    }
+    internal companion object {
+        // Old lab installs have no real queue to resume. Keep credentials and downloaded profiles intact.
+        fun decode(mode: String?) = when {
+            mode == null || mode == "lab" -> Mode()
             mode == "online" -> Mode(online = true)
             Regex("offline/[a-f0-9]{64}").matches(mode) -> Mode(owner = mode.substringAfter('/'))
             else -> error("Unknown playback mode")
         }
     }
-    suspend fun save(online: Boolean) = write(if (online) "online" else "lab")
+    internal suspend fun saveOnline() = write("online")
     internal suspend fun offline(owner: String) {
         require(Regex("[a-f0-9]{64}").matches(owner))
         write("offline/" + owner)

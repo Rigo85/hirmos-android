@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.hirmos.android.HirmosApplication
 import org.hirmos.android.online.QueueChoice
-import org.hirmos.android.online.RemoteTarget
+import org.hirmos.android.online.PlaybackTap
 import org.hirmos.android.network.SongChoice
 import org.hirmos.android.playback.PlaybackService
 import org.hirmos.android.playback.toBundle
@@ -26,17 +26,16 @@ import org.hirmos.android.downloads.Original
 data class PlaybackUiState(
     val connected: Boolean = false, val loaded: Boolean = false, val index: Int = 0,
     val playing: Boolean = false, val wantsPlayback: Boolean = false,
-    val positionMs: Long = 0, val durationMs: Long = 18_000,
+    val positionMs: Long = 0, val durationMs: Long = 0,
     val repeatMode: Int = Player.REPEAT_MODE_OFF, val canNext: Boolean = false, val canSeek: Boolean = false,
     val status: String = "Preparando reproductor…", val error: String? = null,
-    val binding: Boolean = false,
+    val binding: Boolean = false, val ended: Boolean = false,
 )
 
 @UnstableApi
 class PlaybackViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableState = MutableStateFlow(PlaybackUiState())
     val state = mutableState.asStateFlow()
-    val storageWarning = (application as HirmosApplication).checkpoints.warning
     val online = (application as HirmosApplication).onlinePlayback.state
     internal val offline = (application as HirmosApplication).offline
     private var controller: MediaController? = null
@@ -91,11 +90,14 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         val loaded = player.mediaItemCount > 0
         mutableState.value = PlaybackUiState(
             connected = true, loaded = loaded, index = player.currentMediaItemIndex.coerceAtLeast(0),
+            ended = player.playbackState == Player.STATE_ENDED,
             playing = player.isPlaying, wantsPlayback = player.playWhenReady && player.playbackState != Player.STATE_ENDED,
             positionMs = player.currentPosition.coerceAtLeast(0),
-            durationMs = player.duration.takeIf { it > 0 } ?: 18_000,
+            durationMs = player.duration.takeIf { it > 0 } ?: offline.state.value.queue
+                .getOrNull(player.currentMediaItemIndex)?.takeIf { it.ref == player.currentMediaItem?.mediaId }
+                ?.durationMs?.coerceAtLeast(0) ?: 0,
             repeatMode = player.repeatMode, canNext = player.hasNextMediaItem(),
-            canSeek = player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM),
+            canSeek = player.duration > 0 && player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM),
             status = when {
                 !loaded -> "Recuperando tu último punto…"
                 player.playerError != null -> "No se pudo reproducir esta pista"
@@ -119,12 +121,6 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         if (index !in 0 until player.mediaItemCount) return
         if (index == player.currentMediaItemIndex) toggle()
         else { player.seekTo(index, 0); start(player) }
-    }
-    fun playAlbum() {
-        val player = controller ?: return
-        if (!state.value.loaded) return
-        player.seekTo(0, 0)
-        start(player)
     }
     private fun start(player: MediaController) {
         if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
@@ -167,7 +163,6 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         if (online.value.automaticReconnect && state.value.connected)
             command(PlaybackService.CONNECT_ONLINE, Bundle().apply { putBoolean("restoreControl", true) })
     }
-    fun localSamples() = command(PlaybackService.LOCAL_SAMPLES)
     internal fun enterLocal(owner: String) = command(PlaybackService.OPEN_DOWNLOADS, Bundle().apply { putString("owner", owner) })
     internal fun playDownloaded(inventory: Inventory, tracks: List<Original>, index: Int, entry: SavedGroup) {
         val token = offline.offerFromCatalog(inventory, tracks, index, entry)
@@ -180,13 +175,17 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
             putString("choice", token)
         })
     }
-    internal fun playLocal(tracks: List<Original>, index: Int = 0) {
-        val token = offline.offer(tracks, index)
+    internal fun playLocal(tracks: List<Original>, index: Int? = null, shuffled: Boolean = false) =
+        localCommand(PlaybackService.PLAY_DOWNLOADS, tracks, index, shuffled)
+    internal fun shuffleLocal(tracks: List<Original>, enabled: Boolean) =
+        localCommand(PlaybackService.SHUFFLE_DOWNLOADS, tracks, null, enabled)
+    private fun localCommand(action: String, tracks: List<Original>, index: Int?, shuffled: Boolean) {
+        val token = offline.offer(tracks, index, shuffled)
         if (token == null) {
             offline.message(if (tracks.size > 5000) "Elige hasta 5000 canciones." else "Revisa las canciones guardadas.")
             return
         }
-        command(PlaybackService.PLAY_DOWNLOADS, Bundle().apply { putString("choice", token) })
+        command(action, Bundle().apply { putString("choice", token) })
     }
     internal fun requestOnline() = command(PlaybackService.REQUEST_ONLINE)
     internal fun leaveLogin() = command(PlaybackService.CANCEL_RETURN)
@@ -202,13 +201,16 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
             trackId?.let { putString("trackId", it) }
             putBoolean("shuffle", shuffle)
         })
-    fun onlineControl(action: String, position: Long? = null, remote: RemoteTarget?) =
-        command(PlaybackService.ONLINE_CONTROL, Bundle().apply {
+    internal fun onlineControl(action: String, position: Long? = null, tap: PlaybackTap?) {
+        if (tap == null) return
+        command(PlaybackService.ONLINE_CONTROL, tap.toBundle().apply {
             putString("action", action)
             position?.let { putLong("position", it) }
-            remote?.let { putBundle("remote", it.toBundle()) }
         })
-    fun claimOnline() = command(PlaybackService.ONLINE_CLAIM)
+    }
+    internal fun claimOnline(tap: PlaybackTap?) {
+        if (tap != null) command(PlaybackService.ONLINE_CLAIM, tap.toBundle())
+    }
     fun repeatOnline() = command(PlaybackService.ONLINE_REPEAT, Bundle().apply {
         putString("mode", when (online.value.snapshot?.repeat) { "off" -> "all"; "all" -> "one"; else -> "off" })
     })

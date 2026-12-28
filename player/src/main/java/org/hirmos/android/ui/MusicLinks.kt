@@ -20,15 +20,22 @@ internal enum class MusicEntity(val action: String) { ARTIST("Abrir artista"), A
 /** The screen owns navigation. A credit never needs a playback command or a name lookup. */
 internal class MusicNavigation(
     val enabled: Boolean,
-    val openAlbumArtist: ((String, String) -> Unit)? = null,
+    val canResolve: (MusicEntity, String) -> Boolean = { _, _ -> true },
+    val focusedAlbum: ((String, String) -> Unit)? = null,
     val open: (MusicEntity, String) -> Unit,
-)
+) {
+    fun album(id: String, focus: String? = null) {
+        if (focus != null && focusedAlbum != null) focusedAlbum.invoke(id, focus)
+        else open(MusicEntity.ALBUM, id)
+    }
+}
 internal val LocalMusicNavigation = compositionLocalOf<MusicNavigation> { error("Missing music navigation") }
 
 @Composable
 internal fun Modifier.musicLink(entity: MusicEntity, id: String?): Modifier {
     if (id.isNullOrBlank()) return this
     val navigation = LocalMusicNavigation.current
+    if (!navigation.canResolve(entity, id)) return this
     return clickable(enabled = navigation.enabled, role = Role.Button, onClickLabel = entity.action) {
         navigation.open(entity, id)
     }
@@ -55,7 +62,8 @@ private fun TrackLinks(artist: String, artistId: String?, album: String, albumId
         if (name.isBlank()) return
         Text(name, color = Muted, fontSize = size, lineHeight = if (expanded) 19.sp else 17.sp,
             maxLines = if (bar) 1 else 2, overflow = TextOverflow.Ellipsis,
-            textDecoration = if (expanded && !id.isNullOrBlank()) TextDecoration.Underline else null,
+            textDecoration = if (expanded && !id.isNullOrBlank() && LocalMusicNavigation.current.enabled &&
+                LocalMusicNavigation.current.canResolve(kind, id)) TextDecoration.Underline else null,
             modifier = modifier.musicLink(kind, id).heightIn(min = if (expanded) 44.dp else 24.dp).wrapContentHeight())
     }
     if (bar) {

@@ -40,6 +40,8 @@ import org.hirmos.android.HirmosApplication
 import org.hirmos.android.downloads.*
 import org.hirmos.android.network.*
 import org.hirmos.android.online.OnlinePlaybackState
+import org.hirmos.android.online.lastSong
+import org.hirmos.android.online.songKey
 
 private val Menu = outline("Menu") {
     for (y in listOf(6f, 12f, 18f)) { moveTo(4f, y); lineTo(20f, y) }
@@ -65,7 +67,8 @@ private val Library = outline("Library") {
 @UnstableApi
 @Composable
 internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: OnlineRepository,
-    playback: OnlinePlaybackState, model: PlaybackViewModel, back: () -> Unit, samples: () -> Unit) {
+    playback: OnlinePlaybackState, model: PlaybackViewModel, back: () -> Unit, link: ServerLink) {
+    val route = link.route
     val art = repository.artworkPool
     val focus = LocalFocusManager.current
     val field = remember { FocusRequester() }
@@ -79,12 +82,12 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
             keyboard?.hide()
         }
     }
-    val query = remember { TextFieldState(state.results?.term.orEmpty()) }
+    val query = rememberSaveable(saver = TextFieldState.Saver) { TextFieldState(state.searchTerm) }
     var logout by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     val app = LocalContext.current.applicationContext as HirmosApplication
     val downloads = app.downloads
-    val network by app.networkAvailable.collectAsStateWithLifecycle(remember(app) { app.hasNetwork() })
+    val network = route != null
     val account = state.account ?: return
     val owner = remember(state.server, account.id) { ownerKey(state.server, account.id) }
     val overview by downloads.overview.collectAsStateWithLifecycle(Downloads())
@@ -98,24 +101,29 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
             focusSearch = false
         }
     }
+    var panel by rememberSaveable { mutableStateOf<ListeningPanel?>(null) }
+    val readingDevice = state.browsingSaved(network)
+    val device = state.deviceRoot || !network
+    val available = network && !state.busy && remaining == 0L
     val showSaved = {
+        repository.cancelRead()
         focus.clearFocus()
         keyboard?.hide()
         menu = false
+        panel = null
         saved = true
     }
-    val downloadActions = DownloadActions(downloads, owner, local, showSaved, network, model::playDownloaded)
-    val available = !state.busy && remaining == 0L
     val goBack = {
         focus.clearFocus()
         when {
             saved -> saved = false
-            state.busy -> Unit
+            !state.canNavigate -> Unit
             else -> {
                 // Downloads overlays the catalogue. Restore it on the way back from a linked detail.
                 val parent = downloadsParent
                 if (parent != (state.detail?.key ?: 0L) && !repository.back()) back()
                 if (parent == (repository.state.value.detail?.key ?: 0L)) {
+                    repository.cancelRead()
                     downloadsParent = null
                     saved = true
                 }
@@ -123,54 +131,81 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
         }
     }
     BackHandler(onBack = goBack)
-    LaunchedEffect(state.destination, state.section, state.loaded, state.busy, state.message, available, network) {
-        if (network && available && !state.loaded && state.detail == null && state.message == null) repository.loadPage()
+    LaunchedEffect(network) {
+        if (!network && app.reachability.state.value.route == null) repository.useDevice()
     }
-    val stats by produceState<LibraryStats?>(null, state.catalogRevision) { value = repository.stats() }
-    var panel by rememberSaveable { mutableStateOf<ListeningPanel?>(null) }
-    LaunchedEffect(playback.active) { if (!playback.active) panel = null }
-    val navigation = remember(repository, owner, available, keyboard, focus) {
-        fun showCatalog() {
+    LaunchedEffect(state.destination, state.section, state.loaded, state.detail, state.message, available, device, saved) {
+        if (!device && !saved && available && !state.loaded && state.detail == null && state.message == null)
+            repository.loadPage()
+    }
+    val stats by produceState<LibraryStats?>(null, state.catalogRevision, route, device) {
+        if (!device && remaining == 0L) value = repository.stats()
+    }
+    val inventory = local.inventory?.takeIf { it.owner == owner }
+    val library = remember(inventory) { inventory?.let(::DeviceLibrary) }
+    val navigation = remember(repository, owner, state.canNavigate, remaining, readingDevice, library, keyboard, focus) {
+        fun open(entity: MusicEntity, id: String, song: String? = null) {
+            if (!repository.state.value.canNavigate) return
             panel = null
             focusSearch = false
             focus.clearFocus()
             keyboard?.hide()
+            val fromDownloads = saved
             if (saved) {
                 downloadsParent = repository.state.value.detail?.key ?: 0L
                 saved = false
             }
+            val album = entity == MusicEntity.ALBUM
+            val path = app.reachability.state.value
+            if (readingDevice || remaining > 0 || path.route == null ||
+                ((fromDownloads || path.checking || repository.state.value.reading) && library?.link(entity, id) != null)) {
+                repository.openSaved(id, album, song)
+            } else if (album) repository.openAlbum(id, song) else repository.openArtist(id)
         }
-        MusicNavigation(available, openAlbumArtist = { id, credit ->
-            showCatalog()
-            repository.openAlbumArtist(id, credit)
-        }) { entity, id ->
-            showCatalog()
-            when (entity) {
-                MusicEntity.ARTIST -> repository.openArtist(id)
-                MusicEntity.ALBUM -> repository.openAlbum(id)
-            }
-        }
+        MusicNavigation(state.canNavigate,
+            focusedAlbum = { id, song -> open(MusicEntity.ALBUM, id, song) }) { entity, id -> open(entity, id) }
     }
     val now = playback.snapshot
-    val localTrack = playback.track?.takeIf { it.id == now?.track }
-    // Home and the player share a single read. Previewing a remote selection cannot claim or preload.
-    val previewId = now?.track?.takeIf { localTrack == null && !playback.ownsAudio }
-    val preview by key(previewId) {
-        produceState<RemoteTrack?>(null, playback.connected) {
-            if (previewId != null && playback.connected && value == null) value = repository.previewTrack(previewId)
+    val key = playback.songKey(owner)
+    val localTrack = playback.track?.takeIf { it.id == key?.id }
+    // A preview is tied to one occurrence and cannot advance, claim or preload an online queue.
+    val preview by key(owner, key, art) {
+        produceState<RemoteTrack?>(null, route, playback.connected, localTrack, remaining == 0L) {
+            if (key != null && network && playback.connected && localTrack == null && !playback.ownsAudio &&
+                remaining == 0L && value == null) value = repository.previewTrack(key.id)
         }
     }
-    val remote = playback.remote
-    val controls = remember(model, remote) { CatalogControls(
+    val original = inventory?.songs?.get(key?.id ?: repository.lastSong?.key?.id)
+        ?.takeIf { it.ready && it.owner == owner }
+    val label = remember(original) { original?.let {
+        RemoteTrack(it.ref, it.title, it.artist, it.durationMs, it.album, it.albumId,
+            ArtworkRef.parse(it.cover), artistId = it.artistId)
+    } }
+    val reference = lastSong(owner, repository.lastSong, playback,
+        key?.let { occurrence -> preview?.let { occurrence to it } }, label)
+    SideEffect {
+        if (art === repository.artworkPool && repository.state.value.phase == AccessPhase.READY)
+            repository.lastSong = reference
+    }
+    val frozen = reference?.position?.takeIf { playback.showSavedAction }
+    // An empty online player has no action without a route. In particular, an expired
+    // reconnect budget must not move a saved row under a user's finger.
+    val showPlayer = frozen != null || playback.active && (network || playback.ownsAudio || now?.track != null)
+    LaunchedEffect(showPlayer) { if (!showPlayer) panel = null }
+    val downloadActions = DownloadActions(downloads, owner, local, showSaved, network,
+        reference?.remote == true, readingDevice, model::playDownloaded, link, app.reachability::retry)
+    val tap = playback.tap(owner)
+    val controls = remember(model, tap) { CatalogControls(
         play = { track -> if (track.albumId == null) model.onlineSingle(track.id) else model.onlineAlbum(track.albumId, track.id) },
         album = { id, shuffle -> model.onlineAlbum(id, shuffle = shuffle) },
         list = model::onlineSongList,
         single = model::onlineSingle,
-        claim = model::claimOnline,
-        toggle = { model.onlineControl(if (it) "pause" else "play", remote = remote) },
+        claim = { model.claimOnline(tap) },
+        toggle = { model.onlineControl(if (it) "pause" else "play", tap = tap) },
     ) }
-    val playing = CatalogPlayback(now?.track, now?.status == "playing", playback.connected && !playback.controlsBusy,
-        localTrack ?: preview, playback.ownsAudio, playback.hasPlayer, playback.canToggle)
+    val playing = CatalogPlayback(now?.track, frozen == null && now?.status == "playing",
+        network && playback.connected && !playback.controlsBusy && !readingDevice,
+        reference?.track, playback.transferLabel(), playback.showToggle, playback.canToggle, frozen)
     CompositionLocalProvider(LocalArtwork provides art, LocalCatalogRevision provides state.catalogRevision,
         LocalDownloads provides downloadActions, LocalMusicNavigation provides navigation) {
         Scaffold(containerColor = Background, topBar = {
@@ -179,7 +214,7 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                     verticalAlignment = Alignment.CenterVertically) {
                     Box {
                         val canReturn = saved || downloadsParent != null || state.detail != null ||
-                            state.destination == Destination.SEARCH && state.results != null
+                            state.destination == Destination.SEARCH && state.searchTerm.isNotBlank()
                         IconButton(modifier = Modifier.focusRequester(headerButton),
                             onClick = { if (canReturn) goBack() else menu = true }) {
                             if (canReturn) Icon(Back, "Volver", tint = TextColor)
@@ -195,9 +230,8 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                             DropdownMenuItem(text = { Text("Descargas") }, onClick = showSaved)
                             DropdownMenuItem(text = { Text("Escuchar sin conexión") },
                                 onClick = { menu = false; model.enterLocal(owner) })
-                            DropdownMenuItem(text = { Text("Actualizar") }, enabled = available && state.destination != Destination.SEARCH,
+                            DropdownMenuItem(text = { Text("Actualizar") }, enabled = available && !device && state.detail == null && state.destination != Destination.SEARCH,
                                 onClick = { menu = false; repository.loadPage(refresh = true) })
-                            DropdownMenuItem(text = { Text("Muestras") }, onClick = { menu = false; samples() })
                             DropdownMenuItem(text = { Text("Cerrar acceso") }, enabled = !state.busy, onClick = { menu = false; logout = true })
                         }
                     }
@@ -205,43 +239,76 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                         Text("Descargas", fontSize = 21.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                         TextButton(onClick = { model.enterLocal(owner) }) { Text("Sin conexión") }
                         TextButton(enabled = !local.busy && !local.scheduled, onClick = downloads::verify) { Text("Verificar") }
-                    } else LibrarySearch(query, field, available) {
+                    } else LibrarySearch(query, field, state.canNavigate) {
                         downloadsParent = null
                         if (query.text.toString() != it) query.setTextAndPlaceCursorAtEnd(it)
                         submitted++
-                        repository.search(it)
+                        repository.search(it, device = device || remaining > 0)
                     }
                 }
                 Box(Modifier.fillMaxWidth().height(2.dp)) {
                     HorizontalDivider(color = Line)
-                    if (if (saved) local.busy else state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
+                    if (if (saved) local.busy else state.busy && (!device || !state.reading)) LinearProgressIndicator(Modifier.fillMaxSize())
                 }
                 if (!saved && local.scheduled) TransferStrip(downloadActions)
-                if (!network && !saved && state.detail !is Detail.Saved && state.album == null) {
-                    Row(Modifier.fillMaxWidth().background(SurfaceRaised).padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Sin red", color = Muted, fontSize = 14.sp)
-                        TextButton(onClick = { model.enterLocal(owner) }) { Text("Escuchar sin conexión") }
+                if (!saved) {
+                    val pending = state.pending
+                    val current = state.detail
+                    val savedHere = when (current) {
+                        is Detail.Album -> library?.link(MusicEntity.ALBUM, current.album.id)
+                        is Detail.Artist -> library?.link(MusicEntity.ARTIST, current.info.artist.id)
+                        else -> null
+                    }
+                    val pendingHere = pending != null && library?.link(
+                        if (pending.isAlbum) MusicEntity.ALBUM else MusicEntity.ARTIST, pending.id) != null
+                    DeviceBar(state, downloadActions, remaining, savedHere != null, pendingHere,
+                        pin = repository::selectDeviceRoot,
+                        browse = {
+                            when {
+                                pendingHere -> repository.useDevice()
+                                current is Detail.Artist -> repository.openSaved(current.info.artist.id, false)
+                                current is Detail.Album -> repository.openSaved(current.album.id, true, current.focus)
+                                current != null -> showSaved()
+                                else -> repository.selectDeviceRoot(true)
+                            }
+                        },
+                        online = {
+                            val target = state.detail as? Detail.Saved
+                            when {
+                                target != null && target.isAlbum -> repository.openAlbum(target.id, target.focus)
+                                target != null -> repository.openArtist(target.id)
+                                state.detail != null -> Unit
+                                state.destination == Destination.SEARCH -> repository.search(state.searchTerm)
+                                else -> {
+                                    repository.selectDeviceRoot(false)
+                                    repository.loadPage(refresh = true)
+                                }
+                            }
+                        })
+                    if (state.detail is Detail.Saved && state.message != null) {
+                        Text(state.message, color = Amber, fontSize = 13.sp, lineHeight = 18.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
                     }
                 }
             }
         }, bottomBar = {
             Column(Modifier.background(SurfaceColor).navigationBarsPadding()
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
-                if (playback.active) OnlinePlayer(playback, model, repository, playing.current, panel) { panel = it }
+                if (showPlayer)
+                    OnlinePlayer(playback, model, repository, playing.current, frozen, panel) { panel = it }
                 HorizontalDivider(color = Line)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     fun open(destination: Destination) {
                         focus.clearFocus()
                         saved = false
                         downloadsParent = null
-                        repository.navigate(destination)
+                        repository.navigate(destination, device = device)
                         focusSearch = destination == Destination.SEARCH
                     }
                     NavItem("Inicio", Home, !saved && state.destination == Destination.HOME) { open(Destination.HOME) }
                     NavItem("Buscar", Search, !saved && state.destination == Destination.SEARCH) { open(Destination.SEARCH) }
                     NavItem("Biblioteca", Library, !saved && state.destination == Destination.LIBRARY, weight = 1.24f) { open(Destination.LIBRARY) }
-                    if (playback.active) NavItem("Cola", QueueIcon, panel == ListeningPanel.QUEUE) {
+                    if (showPlayer && playback.active) NavItem("Cola", QueueIcon, panel == ListeningPanel.QUEUE) {
                         focus.clearFocus()
                         keyboard?.hide()
                         panel = ListeningPanel.QUEUE
@@ -249,7 +316,7 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                 }
             }
         }) { padding ->
-            CatalogBody(state, repository, stats, playing, controls, available, remaining,
+            CatalogBody(state, repository, stats, playing, controls, available && !readingDevice, remaining,
                 Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(), saved)
         }
         if (logout) AlertDialog(onDismissRequest = { logout = false }, containerColor = SurfaceColor,

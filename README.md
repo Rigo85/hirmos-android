@@ -1,15 +1,13 @@
 # Hirmos para Android
 
-Cliente **nativo Android** de Hirmos, en desarrollo:
-Kotlin, Jetpack Compose y AndroidX Media3. No usa WebView ni empaqueta la PWA.
+Cliente **nativo Android** de Hirmos en desarrollo, con Kotlin, Jetpack
+Compose y AndroidX Media3. El servicio mantiene el reproductor y las
+pantallas usan un `MediaController`. Puedes cerrar la ventana y seguir
+escuchando con los controles del sistema. La cola local y la posición se
+guardan en Room. Al recuperar el proceso, el audio queda **en pausa**.
 
-El servicio posee el reproductor; la pantalla usa un `MediaController`. Incluye
-dos fragmentos PCM originales generados durante el build, controles del sistema,
-seek, repetición, gestión de foco/auriculares y un checkpoint local en Room.
-Cerrar una pantalla no detiene audio en curso. Recuperar un proceso vuelve al
-último punto guardado **en pausa**: no persiste una orden de reproducción automática.
-
-Abre **Más opciones → Conectar a Hirmos** para iniciar sesión. La aplicación
+La primera vez, introduce la dirección HTTPS de tu servidor y tu cuenta.
+Si ya tienes una sesión válida, la aplicación
 abre **Inicio** con la canción actual, tu actividad, tus artistas de los
 últimos 30 días y los discos de tu cuenta. **Ver todos** abre las escuchas
 recientes. En **Ver hábitos** puedes elegir el período y agrupar la actividad
@@ -32,7 +30,9 @@ discografía y artistas relacionados cuando el servidor los proporciona.
   para escucharlo o un crédito para consultar su ficha sin cambiar de pista.
   **Letras** sigue la pista actual y permite saltar a las líneas sincronizadas.
 - En **Descargas**, toca la flecha para ver las pistas de una transferencia.
-  El título del álbum y el nombre del artista abren las fichas del catálogo.
+  El título del álbum y el nombre del artista abren sus fichas. Con ▶
+  puedes escuchar las pistas disponibles, incluidas las de una descarga
+  parcial, respetando el orden de la selección.
 
 Las imágenes se cargan desde Hirmos y se mantienen en una caché acotada en
 memoria por sesión. La ficha indica el origen de las traducciones automáticas.
@@ -51,10 +51,16 @@ Desde Android puedes pausar, reanudar, cambiar de canción, elegir una fila
 de la cola, ajustar la repetición o mover la posición. El audio sigue en el
 dispositivo que lo reproduce. Solo ese dispositivo registra el progreso.
 
-Para llevar el audio al teléfono pulsa **Reproducir aquí**. Si la música
-está en pausa, **Traer aquí en pausa** conserva la posición y espera a que
-pulses ▶. Sin un reproductor activo, **Tomar control aquí** permite recuperar
-la sesión. La aplicación no inicia el audio al recuperar su proceso.
+Si el otro dispositivo está reproduciendo, **Reproducir aquí** lleva
+el audio al teléfono. **Traer aquí en pausa** conserva la posición de
+una sesión pausada en otro equipo y espera a que pulses ▶.
+
+Si la sesión está en pausa y el servidor confirma que ningún dispositivo
+la controla, basta con pulsar ▶. Se conserva la cola y la posición
+confirmada. Si el teléfono figura como salida de una sesión anterior,
+**Recuperar control** permite recuperarla explícitamente. Cuando el estado
+del permiso es incierto, **Actualizar estado** consulta al servidor.
+Abrir la aplicación o recuperar la red nunca inicia el audio por sí solo.
 
 Si se corta el canal de control, la barra muestra **Recuperando conexión…**
 mientras se intenta recuperar la cola del servidor. El plazo de cada intento
@@ -74,7 +80,6 @@ enviar la lista en esa respuesta. La aplicación espera la confirmación del
 servidor para empezar a sonar. Acepta también la respuesta completa de
 servidores anteriores y pide sincronización si le falta la cola indicada.
 
-Las dos muestras locales siguen disponibles en el laboratorio.
 El proyecto, recursos y pruebas Android viven aquí, con un único módulo `player`.
 El código web y el servidor conservan su propio flujo de compilación.
 
@@ -84,8 +89,8 @@ lecturas recuperables tienen un reintento y presupuesto total; una caída de red
 conserva el acceso guardado. Un 401 pide renovación para la misma cuenta.
 La contraseña no se persiste. El token se guarda en un archivo atómico cifrado
 con Android Keystore, fuera de backups; no requiere biometría por petición.
-Cerrar acceso detiene el audio online de este dispositivo. Conserva el checkpoint
-de las muestras; la cola online permanece en el servidor.
+Cerrar acceso detiene el audio online de este dispositivo. La cola online
+permanece en el servidor y cada cuenta conserva sus descargas.
 
 La interfaz incluye ficha de álbum, lista de pistas, barra inferior compacta,
 reproductor ampliado y panel de cola. Tocar el título de la barra abre los controles
@@ -187,24 +192,44 @@ Puedes detener esta tarea y seguir escuchando la música guardada.
 
 ### Escuchar sin conexión
 
-Si pierdes la red con el catálogo abierto, toca el título de una canción
-o el nombre del disco en **Populares** para ver lo guardado. Los enlaces
-del reproductor y la biblioteca usan la misma copia. Si ya estás en la
-ficha de un álbum, puedes ver sus descargas allí mismo. Abrir una ficha
-conserva la reproducción actual.
+Al cambiar de red, la vista ya cargada permanece abierta. Puedes seguir
+leyéndola durante el corte. Pulsa **Ver lo guardado** para abrir la copia
+local de un artista o álbum disponible, o **Ver descargas** para explorar
+tus archivos. Usa Atrás para volver a la ficha anterior.
+
+Si entras en **Inicio**, **Biblioteca** o **Buscar** sin conexión, ves
+las descargas de esta cuenta. Los enlaces desde la última canción y
+**Populares** también abren las fichas guardadas. Abrir una ficha conserva
+la reproducción actual. Recuperar la red respeta la elección de **En este
+dispositivo** y la visita a **Descargas**.
+
+Una VPN puede seguir activa después de perder el acceso al servidor.
+Ante cambios de red o fallos del canal, la aplicación puede comprobar
+`GET /health/live` del servidor configurado, sin enviar credenciales.
+La comprobación tiene un plazo de dos segundos y admite una segunda
+petición ante un fallo temporal. También puedes pulsar **Comprobar conexión**.
+La validación del acceso a tu cuenta y la sincronización del reproductor
+siguen siendo independientes de esa respuesta.
 
 1. Pulsa **Reproducir sin conexión** para empezar por la primera pista
    guardada o toca una pista para empezar por ella. También puedes entrar
    por **Descargas → Sin conexión**. Si abres Hirmos sin red con tu perfil
    guardado, elige **Escuchar sin conexión** en el acceso. El teléfono
    usa una cola local. Si estaba sonando el escritorio, seguirá sonando allí.
-2. Puedes cambiar de canción, repetir, consultar la cola y ajustar las
+2. **Reproducir** inicia una selección nueva. Si ya es la que escuchas,
+   verás **Pausar** o **Reanudar**. Tocar la pista actual hace lo mismo.
+   **Aleatorio** se ilumina al activarlo. Solo mezcla lo que queda por
+   escuchar. Al apagarlo, las pendientes recuperan el orden original.
+   Si entraste con una sola canción, puedes activar **Aleatorio** desde
+   una lista que la contenga para añadir el resto sin interrumpirla.
+3. Puedes cambiar de canción, repetir, consultar la cola y ajustar las
    letras sincronizadas guardadas. El ajuste se conserva en el teléfono.
    Los enlaces de artista y álbum muestran las canciones que tienes
    descargadas. **Volver** recupera la vista y el filtro anteriores.
    Si cierras la aplicación, al abrirla de nuevo podrás reanudar desde
-   el último punto guardado, en pausa.
-3. Pulsa **Volver a online** para comprobar el acceso y enviar los tramos
+   el último punto guardado, en pausa, con el mismo orden de la cola
+   y el estado de **Aleatorio**.
+4. Pulsa **Volver a online** para comprobar el acceso y enviar los tramos
    escuchados a tu cuenta. Si falta conexión, puedes seguir en modo local.
    Recuperar la red por sí solo mantiene la cola local y deja pendientes
    las escuchas. Para tomar el control de otro equipo usa la acción de
@@ -217,40 +242,61 @@ elimina las copias locales y las escuchas que aún no se hayan enviado.
 
 ## Compilar
 
-Requiere JDK compatible con AGP9.5, SDK37.2 y Build-Tools36/37. El Gradle Wrapper
-fija9.6.0; ComposeBOM2026.11.01, Kotlin2.4.21, Media3 1.11.1 y Room2.8.5.
-Configurar `ANDROID_HOME`/`JAVA_HOME` o el SDK desde Android Studio.
+Requiere un JDK compatible con AGP 9.5, SDK 37.2 y Build-Tools 36/37.
+El proyecto usa Gradle Wrapper 9.6.0, Compose BOM 2026.11.01,
+Kotlin 2.4.21, Media3 1.11.1 y Room 2.8.5. Configura `ANDROID_HOME`
+y `JAVA_HOME` o selecciona el SDK en Android Studio.
 
 ```bash
 cd apk
 ./gradlew :player:assembleDebug :player:assembleDebugAndroidTest :player:testDebugUnitTest :player:lintDebug
 ```
 
-La salida normal es `player/build/outputs/apk/debug/player-debug.apk`.
-`HIRMOS_ANDROID_BUILD_ROOT` permite sacar los builds del árbol de trabajo;
-`GRADLE_USER_HOME` mueve las dependencias y `--project-cache-dir` la caché local.
-Nunca versionar `local.properties`, claves, APKs ni cachés.
+La APK de la app queda en `player/build/outputs/apk/debug/player-debug.apk`.
+La variable `HIRMOS_ANDROID_BUILD_ROOT` permite mover las compilaciones
+fuera del árbol. `GRADLE_USER_HOME` mueve las dependencias y
+`--project-cache-dir` mueve la caché del proyecto. Evita versionar
+`local.properties`, claves, APK y cachés.
 
-Identidad provisional de laboratorio: `org.example.hirmos.lab`, nombre visible
-**Hirmos · Lab**. minSdk29 es un mínimo técnico provisional, no una certificación
-de todos los modelos. La identidad y firma de distribución se fijarán por separado.
-La variante release se compila con R8, sin firma de distribución configurada.
-El lockfile y los checksums de dependencias están versionados; las verificaciones
-normales no deben regenerarlos para resolver automáticamente una discrepancia.
+El paquete provisional es `org.example.hirmos.lab` y se muestra como
+**Hirmos · Lab**. El mínimo técnico provisional es Android API 29.
+La identidad y la firma de distribución se fijarán por separado.
+La variante release usa R8. El proyecto incluye las versiones y sumas
+de comprobación de las dependencias. Investiga cualquier discrepancia
+antes de actualizar esos archivos.
 
-Las compilaciones normales requieren HTTPS. Para un laboratorio sintético del
-emulador se puede añadir `-PhirmosLabHttp=true`: el cliente permite HTTP solamente
-en `10.0.2.2` o `127.0.0.1`. No incluye URL ni credenciales de un servidor real.
-La configuración Android limita la excepción de transporte a esos dos destinos;
-no se acepta ningún certificado TLS inválido.
+Las compilaciones normales requieren HTTPS. Para las pruebas locales en
+el emulador, añade `-PhirmosLabHttp=true`. Esta opción permite HTTP solo
+en `10.0.2.2` y `127.0.0.1`. La validación de los certificados TLS se
+mantiene activa. Configura tu propio servidor y cuenta.
 
 ## Probar
 
-En un emulador dedicado Google APIs/AOSP con `su` disponible para enviar el evento
-protegido de audio de la prueba, con la APK y su APK de pruebas instaladas:
+Las pruebas JVM comprueban los cambios de red, la recuperación de la
+VPN, la respuesta del servidor y la selección de canciones guardadas.
+Con memoria limitada, compila primero con `--no-daemon --max-workers=1`
+y abre el emulador cuando Gradle haya terminado.
+
+Los dos audios PCM de 18 segundos se generan exclusivamente en el paquete
+de instrumentación. `PlaybackServiceTest` y `ProcessRecoveryTest` preparan
+un perfil de prueba y usan las descargas, la cola y los controles reales.
+Usa un emulador dedicado Google APIs/AOSP sin sesión personal y con `su`
+disponible para el evento protegido de auriculares. Configura
+`ANDROID_SERIAL` con el identificador del emulador e instala la app
+y las pruebas de la misma compilación.
 
 ```bash
-./gradlew :player:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=org.hirmos.android.PlaybackServiceTest
+output=player/build/outputs/apk
+if [ -n "${HIRMOS_ANDROID_BUILD_ROOT:-}" ]; then
+    output="$HIRMOS_ANDROID_BUILD_ROOT/player/outputs/apk"
+fi
+if [[ "$ANDROID_SERIAL" == emulator-* ]]; then
+    adb -s "$ANDROID_SERIAL" install -r "$output/debug/player-debug.apk" &&
+    adb -s "$ANDROID_SERIAL" install -r "$output/androidTest/debug/player-debug-androidTest.apk" &&
+    adb -s "$ANDROID_SERIAL" shell am instrument -w -e class org.hirmos.android.PlaybackServiceTest org.example.hirmos.lab.test/androidx.test.runner.AndroidJUnitRunner
+else
+    echo "Selecciona un emulador de pruebas"
+fi
 ```
 
 Las pruebas ejercitan fin natural sin Activity ni controlador UI, pantalla apagada,
@@ -307,15 +353,18 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w -e class org.hirmos.android.Proc
 
 Esas fases se omiten si no reciben su argumento; no deben contarse como pruebas
 aprobadas por ejecutar únicamente la suite predeterminada.
-Los checkpoints se escriben cada5s durante reproducción y ante cambios/pausa/seek;
-un kill puede perder lo aún no confirmado. Room se usa fuera del hilo principal,
-con escritura serial y pendiente acotado. No se usa migración destructiva.
-Logs locales: `HirmosPlayback` y `HirmosCheckpoint`, sin cuentas ni credenciales.
+La posición local se guarda cada cinco segundos durante la reproducción
+y al pausar, saltar o cambiar de pista. Un cierre forzado puede perder el
+avance pendiente. Room escribe fuera del hilo principal. Los registros
+`HirmosPlayback`, `HirmosSocket` y `HirmosHttp` informan de las operaciones
+sin incluir credenciales.
 
-Para revisión manual: reproducir, avanzar/retroceder, mover la barra, alternar
-repetición y elegir **Más opciones → Cerrar vista de prueba**; continuar con los controles de Android.
-El emulador no certifica ahorro de batería, Bluetooth ni políticas de fabricantes:
-esa aceptación requiere teléfonos físicos y sesiones prolongadas.
+Para la revisión manual, reproduce un álbum de tu biblioteca, prueba
+avance, pausa y repetición y cierra la ventana. Comprueba los controles de
+Android. Con el álbum descargado, prueba también una pérdida de conexión
+con y sin VPN mientras la canción está en pausa. Comprueba el acceso
+a la copia desde Inicio, la barra y la ficha, y que recuperar la red
+mantiene la reproducción local hasta elegir **Volver a online**.
 No instalar la instrumentación debug sobre una APK release minificada: requiere
 un target de pruebas compatible con el mapeo de R8 o una prueba externa por UI y
 controles del sistema. No añadir reglas amplias de conservación para ocultar esa

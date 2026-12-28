@@ -10,6 +10,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import org.hirmos.android.HirmosApplication
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -25,33 +27,75 @@ import org.hirmos.android.network.*
 import org.hirmos.android.downloads.ownerKey
 import androidx.media3.common.util.UnstableApi
 
+@Composable
+internal fun retryCountdown(retryAt: Long): Long {
+    fun seconds() = ((retryAt - System.nanoTime() / 1_000_000 + 999) / 1000).coerceAtLeast(0)
+    var remaining by remember(retryAt) { mutableLongStateOf(seconds()) }
+    LaunchedEffect(retryAt) {
+        while (remaining > 0) {
+            delay(500)
+            remaining = seconds()
+        }
+    }
+    return remaining
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @UnstableApi
 @Composable
-fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: () -> Unit, samples: () -> Unit,
+fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: () -> Unit,
     returning: Boolean = false) {
     val state by repository.state.collectAsStateWithLifecycle()
-    val session by model.online.collectAsStateWithLifecycle()
+    val app = LocalContext.current.applicationContext as HirmosApplication
+    val monitor = app.reachability
+    val link by monitor.state.collectAsStateWithLifecycle()
+    val route = link.route
+    LaunchedEffect(state.reading, state.pending?.key, returning) {
+        if (state.reading && !returning) {
+            delay(1_500)
+            if (repository.state.value.reading) monitor.suspect()
+        }
+    }
+    var lastRoute by remember { mutableStateOf(route) }
+    LaunchedEffect(route, returning) {
+        if (lastRoute != route && route != null && !returning) {
+            delay(400)
+            val current = repository.state.value
+            if (current.phase == AccessPhase.UNREACHABLE && !current.busy &&
+                current.failure in setOf(OnlineFailure.Kind.NETWORK, OnlineFailure.Kind.UNAVAILABLE))
+                repository.retrySession()
+        }
+        lastRoute = route
+    }
+    val projection by model.online.collectAsStateWithLifecycle()
+    val session = if (projection.snapshot != null && app.onlinePlayback.profile !=
+        state.account?.let { ownerKey(state.server, it.id) }) org.hirmos.android.online.OnlinePlaybackState()
+        else if (route == null) projection.copy(connected = false, remote = null) else projection
     val player by model.state.collectAsStateWithLifecycle()
     val rejected by model.commandMessage.collectAsStateWithLifecycle()
     val playback = if (player.connected) session.copy(message = session.message ?: rejected)
         else session.copy(connected = false, busy = false, ownsAudio = false, message = player.status,
             connecting = player.binding, recoverable = false)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, state.phase, state.account?.id, state.server, model) {
+    LaunchedEffect(lifecycle, returning, monitor) {
+        if (!returning) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { monitor.foreground() }
+    }
+    LaunchedEffect(lifecycle, state.phase, state.account?.id, state.server, model, route, returning) {
         if (!returning && state.phase == AccessPhase.READY) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             // One fresh attempt per foreground visit after bounded transport recovery.
             // No queue operation, transfer of authority, play or retry of a previous command.
             model.connect()
+            if (route == null) return@repeatOnLifecycle
+            delay(400)
             model.state.first { it.connected }
             model.online.first { it.automaticReconnect }
             model.recoverOnline()
         }
     }
-    LaunchedEffect(state.phase, player.connected, returning) {
+    LaunchedEffect(state.phase, player.connected, returning, route) {
         if (state.phase == AccessPhase.READY && player.connected) {
             if (returning) model.finishReturn()
-            else if (!playback.active) model.connectOnline()
+            else if (route != null && !playback.active) model.connectOnline()
         }
     }
     var server by rememberSaveable { mutableStateOf("") }
@@ -64,18 +108,12 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
     LaunchedEffect(state.phase) {
         if (state.phase == AccessPhase.READY) { password.edit { replace(0, length, "") }; passwordVisible = false }
     }
-    var remaining by remember { mutableLongStateOf(0) }
-    LaunchedEffect(state.retryAt) {
-        do {
-            remaining = ((state.retryAt - System.nanoTime() / 1_000_000 + 999) / 1000).coerceAtLeast(0)
-            if (remaining > 0) delay(500)
-        } while (remaining > 0)
-    }
-    val available = !state.busy && remaining == 0L
+    val remaining = retryCountdown(state.retryAt)
+    val available = route != null && !state.busy && remaining == 0L
     HirmosTheme {
         if (!returning && state.phase == AccessPhase.READY) {
             key(state.server, state.account?.id) {
-                CatalogScreen(state, remaining, repository, playback, model, back, samples)
+                CatalogScreen(state, remaining, repository, playback, model, back, link)
             }
             return@HirmosTheme
         }
@@ -93,8 +131,7 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
         Scaffold(containerColor = Background, topBar = {
             TopAppBar(title = { Text(if (returning) "Volver a online" else "Conectar a Hirmos",
                 fontSize = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = { TextButton(onClick = back) { Text("Volver") } },
-                actions = { if (!returning) TextButton(onClick = samples) { Text("Muestras") } },
+                navigationIcon = { if (returning) TextButton(onClick = back) { Text("Volver") } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Background))
         }) { padding ->
             LazyColumn(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
@@ -113,10 +150,12 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
                 }
                 if (!returning && state.account != null && state.server.isNotBlank()) item {
                     val owner = ownerKey(state.server, requireNotNull(state.account).id)
-                    OutlinedButton(onClick = { model.enterLocal(owner) }, enabled = player.connected && !state.busy,
+                    OutlinedButton(onClick = { model.enterLocal(owner) }, enabled = player.connected && (!state.busy || state.validatingSession),
                         modifier = Modifier.fillMaxWidth()) { Text("Escuchar sin conexión") }
                 }
-                if (returning && (state.phase == AccessPhase.READY || state.busy)) item {
+                if (!returning && state.validatingSession) item {
+                    Text("Comprobando tu acceso. Puedes abrir tus descargas ahora.", color = Muted)
+                } else if (returning && (state.phase == AccessPhase.READY || state.busy)) item {
                     Text("Comprobando el acceso. La música local seguirá sonando hasta validar tu cuenta.", color = Muted)
                     if (!player.connected) TextButton(onClick = model::connect) { Text("Recuperar reproductor") }
                 } else if (state.phase == AccessPhase.UNREACHABLE && state.account != null) {

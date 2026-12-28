@@ -89,25 +89,38 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
     val current = if (player.loaded) view.queue.getOrNull(player.index) else null
     var panel by rememberSaveable { mutableStateOf<ListeningPanel?>(null) }
     var tab by rememberSaveable(inventory.owner) {
-        mutableStateOf(if (view.entry?.isAlbum == false) DownloadView.ARTISTS else DownloadView.ALBUMS)
+        mutableStateOf(when {
+            view.entry?.single == true -> DownloadView.SONGS
+            view.entry?.isAlbum == false -> DownloadView.ARTISTS
+            else -> DownloadView.ALBUMS
+        })
     }
     var query by rememberSaveable(inventory.owner) { mutableStateOf("") }
-    var group by rememberSaveable(inventory.owner) { mutableStateOf(view.entry?.id) }
+    var group by rememberSaveable(inventory.owner) { mutableStateOf(view.entry?.takeUnless { it.single }?.id) }
     var linked by rememberSaveable(inventory.owner) { mutableStateOf<Pair<MusicEntity, String>?>(null) }
     val focus = LocalFocusManager.current
-    val navigation = remember(inventory.owner, focus) {
-        MusicNavigation(true) { kind, id ->
+    val library = remember(inventory) { DeviceLibrary(inventory) }
+    val navigation = remember(library, focus) {
+        MusicNavigation(true, canResolve = { kind, id -> library.link(kind, id) != null }) { kind, id ->
             focus.clearFocus()
             panel = null
             linked = kind to id
         }
     }
     val list = rememberLazyListState()
-    val entries = remember(inventory, tab, query) { inventory.rows(tab, query.trim()) }
+    val entries = remember(library, tab, query) { library.rows(tab, query) }
     // Links open the whole local group without discarding the previous search or queue.
-    val target = remember(inventory, linked) { linked?.let { (kind, id) -> inventory.linkedGroup(kind, id) } }
-    val detail = target ?: entries.firstOrNull { it.id == group }
+    val target = remember(library, linked) { linked?.let { (kind, id) -> library.link(kind, id) } }
+    val detail = target ?: group?.let { id ->
+        val kind = if (tab == DownloadView.ALBUMS) MusicEntity.ALBUM else MusicEntity.ARTIST
+        library.link(kind, id) ?: entries.firstOrNull { it.id == id }
+    }
     val tracks = remember(detail, entries) { detail?.tracks ?: entries.flatMap { it.tracks } }
+    val queueIndex = remember(view.queue) { LocalQueueIndex(view.queue) }
+    val activeList = current != null && remember(queueIndex, tracks) { queueIndex.controls(tracks) }
+    // Browsing another selection may arm its initial order, but must not interrupt existing audio.
+    var pendingShuffle by remember(inventory.owner, tracks, view.revision) { mutableStateOf(false) }
+    val shuffled = if (activeList) view.shuffled else pendingShuffle
     LaunchedEffect(tab, query, group) { list.scrollToItem(0) }
     LaunchedEffect(lifecycle, model) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -137,7 +150,7 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
                 HorizontalDivider(color = Line)
             }
         }, bottomBar = {
-            if (current != null) LocalPlayerBar(current, player, model, view.queue, panel) { panel = it }
+            if (current != null) LocalPlayerBar(current, player, model, view, panel) { panel = it }
         }) { padding ->
             Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
                 contentAlignment = Alignment.TopCenter) {
@@ -168,11 +181,12 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
                             }))
                     } else item {
                         Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            OfflineCover(tracks.first(), Modifier.size(84.dp))
+                            detail.image?.let { OfflineCover(it, Modifier.size(84.dp)) }
                             Column(Modifier.weight(1f).padding(start = 14.dp)) {
                                 val album = if (target != null) linked?.first == MusicEntity.ALBUM else tab == DownloadView.ALBUMS
                                 Eyebrow(if (album) "ÁLBUM" else "ARTISTA")
                                 Text(detail.title, fontWeight = FontWeight.Bold, fontSize = 23.sp, lineHeight = 28.sp)
+                                SavedCredit(detail)
                                 Text(detail.subtitle, color = Muted)
                             }
                         }
@@ -184,31 +198,39 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
                         }
                         detail == null && entries.isEmpty() -> item { Text("Sin resultados.", color = Muted) }
                         detail == null && tab != DownloadView.SONGS -> items(entries, key = { it.id }) { row ->
-                            Row(Modifier.fillMaxWidth().clickable { group = row.id }.padding(vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                OfflineCover(row.tracks.first(), Modifier.size(54.dp))
-                                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                                    Text(row.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Text(row.subtitle, color = Muted, fontSize = 13.sp)
-                                }
-                                IconButton(onClick = { model.playLocal(row.tracks) }, enabled = player.connected) {
-                                    Icon(PlayIcon, "Reproducir " + row.title, tint = Amber)
-                                }
-                            }
-                            HorizontalDivider(color = Line)
+                            val active = current != null && !player.ended && queueIndex.controls(row.tracks)
+                            StoredRow(row, { group = row.id }, play = if (player.connected && row.tracks.isNotEmpty())
+                                ({ if (active) model.toggle() else model.playLocal(row.tracks) }) else null,
+                                playing = active && player.wantsPlayback)
                         }
                         else -> {
-                            item {
-                                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Button(onClick = { model.playLocal(tracks) }, enabled = player.connected) { Text("Reproducir") }
-                                    OutlinedButton(onClick = { model.playLocal(tracks.shuffled()) },
-                                        enabled = player.connected && tracks.size > 1) { Text("Aleatorio") }
-                                }
+                            if (detail != null) creditedAlbums(detail)
+                            if (tracks.isNotEmpty()) item {
+                                LocalPlaybackControls(
+                                    enabled = player.connected, canShuffle = tracks.size in 2..5000,
+                                    current = activeList && !player.ended, playing = player.wantsPlayback,
+                                    shuffled = shuffled,
+                                    play = {
+                                        when {
+                                            activeList && !player.ended -> model.toggle()
+                                            activeList && view.queue.size == tracks.size -> model.select(0)
+                                            else -> model.playLocal(tracks, shuffled = shuffled)
+                                        }
+                                    },
+                                    shuffle = {
+                                        if (activeList) model.shuffleLocal(tracks, !shuffled)
+                                        else pendingShuffle = !pendingShuffle
+                                    })
                             }
                             itemsIndexed(tracks, key = { _, track -> track.ref }) { index, track ->
-                                LocalSong(track, current?.ref == track.ref, player.playing) {
-                                    if (view.queue == tracks) model.select(index) else model.playLocal(tracks, index)
+                                val selected = current?.ref == track.ref
+                                LocalSong(track, selected, player.wantsPlayback) {
+                                    val position = queueIndex.position(track)
+                                    when {
+                                        selected -> model.toggle()
+                                        activeList && position != null -> model.select(position)
+                                        else -> model.playLocal(tracks, index, shuffled)
+                                    }
                                 }
                             }
                         }
@@ -259,7 +281,7 @@ internal fun OfflineCover(track: Original, modifier: Modifier, size: Int = 128) 
 }
 
 @Composable
-internal fun SavedLyricsPanel(track: Original, positionMs: Long, seek: (Long) -> Unit) {
+internal fun SavedLyricsPanel(track: Original, positionMs: Long, seek: ((Long) -> Unit)?) {
     val assets = (LocalContext.current.applicationContext as HirmosApplication).downloads.shelf.assets
     key(track.owner, track.fileId) {
         var doc by remember { mutableStateOf<Lyrics?>(null) }
@@ -315,7 +337,9 @@ internal fun SavedLyricsPanel(track: Original, positionMs: Long, seek: (Long) ->
 @UnstableApi
 @Composable
 private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: PlaybackViewModel,
-    queue: List<Original>, panel: ListeningPanel?, show: (ListeningPanel?) -> Unit) {
+    view: LocalView, panel: ListeningPanel?, show: (ListeningPanel?) -> Unit) {
+    val queue = view.queue
+    val changeShuffle = { model.shuffleLocal(queue, !view.shuffled) }
     Surface(color = SurfaceColor) {
         Column(Modifier.navigationBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
             HorizontalDivider(color = Line)
@@ -344,6 +368,8 @@ private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: Play
                     Text(track.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     TrackLinks(track, CreditLayout.BAR)
                 }
+                if (panel == ListeningPanel.QUEUE)
+                    LocalShuffleIcon(view.shuffled, player.connected && queue.size > 1, changeShuffle)
                 PlayButton(player, model::toggle, Modifier.size(48.dp))
             }
             HorizontalDivider(color = Line)
@@ -354,7 +380,7 @@ private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: Play
                     val list = rememberLazyListState(initialFirstVisibleItemIndex = player.index.coerceAtMost(queue.lastIndex))
                     LazyColumn(Modifier.fillMaxSize(), state = list) {
                         itemsIndexed(queue, key = { _, row -> row.ref }) { index, row ->
-                            LocalSong(row, index == player.index, player.playing) { model.select(index) }
+                            LocalSong(row, index == player.index, player.wantsPlayback) { model.select(index) }
                         }
                     }
                 }
@@ -381,14 +407,17 @@ private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: Play
                                 Icon(NextIcon, "Siguiente", Modifier.size(30.dp))
                             }
                         }
-                        TextButton(onClick = model::cycleRepeat) {
-                            Icon(RepeatIcon, null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(when (player.repeatMode) {
-                                Player.REPEAT_MODE_ONE -> "Repetir pista · 1"
-                                Player.REPEAT_MODE_ALL -> "Repetir cola"
-                                else -> "Repetición desactivada"
-                            })
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            LocalShuffleIcon(view.shuffled, player.connected && queue.size > 1, changeShuffle)
+                            TextButton(onClick = model::cycleRepeat) {
+                                Icon(RepeatIcon, null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(when (player.repeatMode) {
+                                    Player.REPEAT_MODE_ONE -> "Repetir pista · 1"
+                                    Player.REPEAT_MODE_ALL -> "Repetir cola"
+                                    else -> "Repetición desactivada"
+                                })
+                            }
                         }
                         Text("${player.index + 1} de ${queue.size} canciones", color = Muted, fontSize = 12.sp)
                     }

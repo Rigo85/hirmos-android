@@ -118,6 +118,21 @@ class OnlineAccessTest {
     private fun json() = OnlineJson.sessionJson(info()).toString()
     private fun reply(code: Int, body: String = "{}") = MockResponse.Builder().code(code).addHeader("Content-Type", "application/json").body(body)
 
+    @Test fun healthCheckConstructsOnAndroidAndValidatesTheActualReply() = runBlocking {
+        // Android and the desktop JVM differ in regular expression syntax.
+        // This must run on Android, including the cold initialization of ServerProbe.
+        val probe = ServerProbe(true)
+        MockWebServer().use { server ->
+            server.start()
+            val origin = server.url("/").toString().replace("localhost", "127.0.0.1")
+            server.enqueue(reply(200, """{"status":"ok"}""").build())
+            server.enqueue(reply(200, """{"status":"o k"}""").build())
+            assertEquals(Health.LIVE, probe.check(origin).health)
+            assertEquals(Health.INVALID, probe.check(origin).health)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun loginCookieRenewalAndLogoutUseTheExistingContract() = runBlocking {
         MockWebServer().use { server ->
             server.start()
@@ -199,9 +214,19 @@ class OnlineAccessTest {
                 withContext(Dispatchers.Main) { repository.openAlbum("album", "chosen") }
                 val state = await(repository) { it.detail is Detail.Saved || it.message != null }
                 if (kind == OnlineFailure.Kind.NETWORK || kind == OnlineFailure.Kind.UNAVAILABLE) {
-                    assertEquals(kind, (state.detail as Detail.Saved).reason)
+                    val saved = state.detail as Detail.Saved
+                    assertEquals(kind, saved.reason)
                     assertNull(state.message)
+                    withContext(Dispatchers.Main) { repository.openAlbum("album", "chosen") }
+                    val retry = await(repository) { !it.busy }
+                    assertEquals(state.history, retry.history)
+                    gateway.albumFailure = OnlineFailure(OnlineFailure.Kind.FORBIDDEN)
+                    withContext(Dispatchers.Main) { repository.openAlbum("album", "chosen") }
+                    val denied = await(repository) { it.failure == OnlineFailure.Kind.FORBIDDEN }
+                    assertEquals(saved, denied.detail)
+                    assertEquals(gateway.albumFailure!!.userMessage, denied.message)
                     withContext(Dispatchers.Main) { assertTrue(repository.back()) }
+                    assertNull(repository.state.value.failure)
                 } else assertEquals(OnlineFailure(kind).userMessage, state.message)
                 assertEquals(artist, repository.state.value.detail)
             }
@@ -778,6 +803,181 @@ class OnlineAccessTest {
             assertNull(store.value)
         } finally { scope.cancel() }
     }
+    @Test fun routeLossDoesNotReplaceVisiblePagesOrTheirHistory() = runBlocking {
+        val gateway = FakeGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+        suspend fun checkPage() {
+            val before = repository.state.value
+            assertFalse(before.browsingSaved(true))
+            withContext(Dispatchers.Main) { repeat(3) { repository.useDevice() } }
+            assertSame(before, repository.state.value)
+            assertFalse(before.browsingSaved(false))
+            assertFalse(before.browsingSaved(true))
+        }
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            assertTrue(repository.state.value.browsingSaved(false))
+            withContext(Dispatchers.Main) { repository.loadPage() }
+            await(repository) { it.home != null }
+            checkPage()
+            withContext(Dispatchers.Main) {
+                repository.navigate(Destination.LIBRARY, LibrarySection.ARTISTS)
+                repository.loadPage()
+            }
+            await(repository) { it.artists != null }
+            checkPage()
+            withContext(Dispatchers.Main) { repository.search("First") }
+            await(repository) { it.results != null }
+            checkPage()
+            withContext(Dispatchers.Main) { repository.openArtist("variant") }
+            await(repository) { it.artistResults != null }
+            checkPage()
+            val artist = repository.state.value.detail
+            withContext(Dispatchers.Main) { repository.openAlbum("record", "chosen") }
+            await(repository) { it.album != null }
+            checkPage()
+            val album = repository.state.value.detail
+            withContext(Dispatchers.Main) {
+                repository.openSaved("record", true, "chosen")
+                assertTrue(repository.state.value.browsingSaved(false))
+                assertTrue(repository.state.value.browsingSaved(true))
+                assertTrue(repository.back())
+                assertSame(album, repository.state.value.detail)
+                assertTrue(repository.back())
+                assertSame(artist, repository.state.value.detail)
+                assertTrue(repository.back())
+                assertEquals("First", repository.state.value.results?.term)
+                assertEquals(Destination.SEARCH, repository.state.value.destination)
+            }
+            assertEquals(1, gateway.albumCalls)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun onlyAUserChoicePersistsTheDeviceFilterAcrossRecovery() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(FakeGateway(), MemoryStore(record()), scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            withContext(Dispatchers.Main) {
+                repository.useDevice()
+                assertTrue(repository.state.value.browsingSaved(false))
+                assertFalse(repository.state.value.browsingSaved(true))
+                repository.navigate(Destination.LIBRARY, LibrarySection.ALBUMS, device = true)
+                assertTrue(repository.state.value.browsingSaved(true))
+                repository.search("Local", device = true)
+                assertTrue(repository.state.value.browsingSaved(true))
+                repository.openSaved("album", true)
+                repository.useDevice()
+                assertTrue(repository.back())
+                assertEquals("Local", repository.state.value.searchTerm)
+                assertTrue(repository.state.value.browsingSaved(true))
+                repository.selectDeviceRoot(false)
+                assertFalse(repository.state.value.browsingSaved(true))
+            }
+        } finally { scope.cancel() }
+    }
+
+    @Test fun lossOrBackReplacesOnlyThePendingReadAndIgnoresLateReplies() = runBlocking {
+        for (goBack in listOf(false, true)) {
+            val gateway = FakeGateway()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+            val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+            val latch = CompletableDeferred<Unit>()
+            try {
+                withContext(Dispatchers.Main) { repository.initialize() }
+                await(repository) { it.phase == AccessPhase.READY }
+                gateway.waitingAlbum = latch
+                withContext(Dispatchers.Main) {
+                    repository.search("First", device = true)
+                    repository.openAlbum("record", "chosen")
+                }
+                withTimeout(2000) { gateway.started.await() }
+                val loading = repository.state.value
+                assertTrue(loading.reading && loading.canNavigate)
+                assertEquals("record", loading.pending?.id)
+                withContext(Dispatchers.Main) {
+                    if (goBack) assertTrue(repository.back()) else repository.useDevice()
+                }
+                val local = repository.state.value
+                assertFalse(local.busy)
+                assertEquals("First", local.searchTerm)
+                if (goBack) assertNull(local.detail) else {
+                    val detail = local.detail as Detail.Saved
+                    assertEquals("record", detail.id)
+                    assertEquals("chosen", detail.focus)
+                }
+                latch.complete(Unit)
+                withContext(Dispatchers.Main) { yield() }
+                assertEquals(local, repository.state.value)
+                assertEquals(1, gateway.albumCalls)
+                assertEquals(1, gateway.sessionCalls)
+                withContext(Dispatchers.Main) {
+                    repository.navigate(Destination.HOME, device = true)
+                    repository.openSaved("band", false)
+                    repository.openSaved("record", true)
+                    assertTrue(repository.back())
+                    assertEquals("band", (repository.state.value.detail as Detail.Saved).id)
+                    assertTrue(repository.back())
+                    assertFalse(repository.back())
+                }
+                assertEquals(1, gateway.albumCalls)
+            } finally { latch.complete(Unit); scope.cancel() }
+        }
+    }
+
+    @Test fun downloadsCanInterruptASlowSessionCheckWithoutForgettingTheProfile() = runBlocking {
+        val gateway = FakeGateway()
+        val gate = CompletableDeferred<Unit>()
+        gateway.sessionWait = gate
+        val saved = record()
+        val store = MemoryStore(saved)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, store, scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            val checking = withTimeout(2_000) { repository.state.first { it.validatingSession } }
+            assertEquals(saved.session.account, checking.account)
+            assertTrue(checking.busy)
+            val parked = withTimeout(2_000) { withContext(Dispatchers.Main) { repository.park() } }
+            gate.complete(Unit)
+            assertSame(saved, parked)
+            assertSame(saved, store.value)
+            assertNull(repository.authenticatedAccess.value)
+            assertFalse(repository.state.value.validatingSession)
+            assertEquals(1, gateway.sessionCalls)
+            withContext(Dispatchers.Main) { repository.requestReturn() }
+            await(repository) { it.phase == AccessPhase.READY }
+            assertEquals(2, gateway.sessionCalls)
+            assertEquals(saved.session.account, repository.state.value.account)
+        } finally { gate.complete(Unit); scope.cancel() }
+    }
+
+    @Test fun offlineSearchReplacesANetworkLookupEvenDuringCooldown() = runBlocking {
+        val gateway = FakeGateway()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val repository = OnlineRepository(gateway, MemoryStore(record()), scope)
+        try {
+            withContext(Dispatchers.Main) { repository.initialize() }
+            await(repository) { it.phase == AccessPhase.READY }
+            gateway.fail = OnlineFailure(OnlineFailure.Kind.RATE_LIMIT, retryAfterMs = 30_000)
+            withContext(Dispatchers.Main) { repository.search("server") }
+            val failed = await(repository) { it.failure == OnlineFailure.Kind.RATE_LIMIT }
+            withContext(Dispatchers.Main) {
+                repository.search("local", device = true)
+                repository.openSaved("album", true)
+                repository.openAlbum("forbidden")
+            }
+            val state = repository.state.value
+            assertEquals("local", state.searchTerm)
+            assertEquals(failed.retryAt, state.retryAt)
+            assertEquals("album", (state.detail as Detail.Saved).id)
+            assertEquals(0, gateway.albumCalls)
+        } finally { scope.cancel() }
+    }
+
     @Test fun storageFailureCannotPublishAuthenticatedState() = runBlocking {
         val store = MemoryStore(null)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -807,6 +1007,8 @@ class OnlineAccessTest {
         var songsFor: String? = null
         var savedAlbum: RemoteAlbum? = null
         var albumFailure: OnlineFailure? = null
+        var waitingAlbum: CompletableDeferred<Unit>? = null
+        var albumCalls = 0
         val years = mutableListOf<Pair<String?, Int>>()
         var fail: OnlineFailure? = null
         var gate: CompletableDeferred<Unit>? = null
@@ -814,7 +1016,13 @@ class OnlineAccessTest {
         override suspend fun login(server: ServerAddress, email: String, password: String, previous: AccessRecord?): AccessRecord {
             started.complete(Unit); gate?.await(); return record()
         }
-        override suspend fun session(access: AccessRecord): SessionInfo { sessionCalls++; fail?.let { throw it }; return info() }
+        var sessionWait: CompletableDeferred<Unit>? = null
+        override suspend fun session(access: AccessRecord): SessionInfo {
+            sessionCalls++
+            sessionWait?.await()
+            fail?.let { throw it }
+            return info()
+        }
         override suspend fun logout(access: AccessRecord) {}
         override suspend fun lyrics(access: AccessRecord, track: String) = Lyrics(emptyList(), false, 0, false)
         override suspend fun lookup(access: AccessRecord, ids: List<String>) = TrackLookup(emptyMap(), emptySet())
@@ -851,6 +1059,8 @@ class OnlineAccessTest {
             else AlbumPage(listOf(album, album.copy(id = "second")), null)
         }
         override suspend fun album(access: AccessRecord, id: String): RemoteAlbum {
+            albumCalls++
+            waitingAlbum?.let { started.complete(Unit); withContext(NonCancellable) { it.await() } }
             albumFailure?.let { throw it }
             return savedAlbum ?: RemoteAlbum(id, "Test", "Test", 1, null, listOf(track(access, "chosen")))
         }

@@ -20,13 +20,15 @@ import androidx.media3.common.util.UnstableApi
 import org.hirmos.android.network.OnlineRepository
 import org.hirmos.android.network.RemoteTrack
 import org.hirmos.android.online.OnlinePlaybackState
+import org.hirmos.android.online.Output
 
 internal enum class ListeningPanel(val label: String) { PLAYER("Sonando"), LYRICS("Letras"), QUEUE("Cola") }
 
-internal fun transferLabel(playing: Boolean, remote: Boolean) = when {
-    playing -> "Reproducir aquí"
-    remote -> "Traer aquí en pausa"
-    else -> "Tomar control aquí"
+internal fun OnlinePlaybackState.transferLabel(): String? = when (output) {
+    Output.REMOTE -> if (wantsPlay) "Reproducir aquí" else "Traer aquí en pausa"
+    Output.RECOVER -> "Recuperar control"
+    Output.REFRESH -> "Actualizar estado"
+    else -> null
 }
 
 internal val ExpandIcon = outline("Expand") { moveTo(6f, 15f); lineTo(12f, 9f); lineTo(18f, 15f) }
@@ -70,20 +72,34 @@ internal fun ExpandedPlayer(panel: ListeningPanel, show: (ListeningPanel?) -> Un
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, repository: OnlineRepository,
-    track: RemoteTrack?, panel: ListeningPanel?, show: (ListeningPanel?) -> Unit) {
+    track: RemoteTrack?, lastPosition: Long?, panel: ListeningPanel?, show: (ListeningPanel?) -> Unit) {
+    val device = LocalDownloads.current
+    val network = device?.network != false
+    if (track != null && lastPosition != null) {
+        LastSongPlayer(track, lastPosition, panel,
+            if (network && state.manualReconnect) model::connectOnline else null, show)
+        return
+    }
     val snapshot = state.snapshot
     val selected = snapshot?.track != null
     val wantsPlay = state.wantsPlay
     val canAct = state.connected && !state.controlsBusy
     val remote = state.remote != null
-    val transferable = selected && !state.ownsAudio
-    val takeHere = transferLabel(snapshot?.status == "playing", remote)
+    val tap = state.tap(device?.owner)
+    val takeHere = state.transferLabel()
+    val claim = { model.claimOnline(tap) }
     val atEnd = snapshot != null && selected && snapshot.index == snapshot.queue.lastIndex && snapshot.repeat == "off"
     val status = when {
+        !network && state.playing -> "Reproduciendo aquí · " + device.offlineReason
+        !network -> device.offlineReason
         state.connecting && snapshot == null -> "Conectando…"
         state.connecting -> "Recuperando conexión…"
         !state.connected -> "Sin conexión al control online"
         !selected -> "Elige una canción"
+        state.canResumeHere -> "En pausa"
+        snapshot.status == "stopped" -> "Fin de la cola"
+        state.output == Output.REFRESH -> "Comprueba el dispositivo de salida"
+        state.output == Output.RECOVER -> "Control pendiente de recuperar"
         !state.hasPlayer -> "Sin reproductor activo"
         state.needsInteraction -> "Autoriza el audio en el otro dispositivo"
         remote && snapshot.phase in setOf("error", "blocked") -> "Audio remoto detenido"
@@ -94,14 +110,15 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, 
         wantsPlay -> "Preparando audio…"
         else -> "En pausa"
     }
-    val toggle = { model.onlineControl(if (wantsPlay) "pause" else "play", remote = state.remote) }
+    val toggle = { model.onlineControl(if (wantsPlay) "pause" else "play", tap = tap) }
     val playButton = PlaybackUiState(loaded = state.canToggle, wantsPlayback = wantsPlay)
     Surface(color = SurfaceColor) {
         Column {
             HorizontalDivider(color = Line)
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                 val expand = Modifier.clickable(onClickLabel = "Abrir reproductor") { show(ListeningPanel.PLAYER) }
-                CatalogArtwork(track?.cover, track?.title ?: "Hirmos", Modifier.size(48.dp).then(expand), pixels = 128)
+                if (track == null) AlbumArtwork(Modifier.size(48.dp).then(expand))
+                else CurrentCover(track, Modifier.size(48.dp).then(expand), 128)
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f).heightIn(min = 48.dp).wrapContentHeight().padding(end = 8.dp)) {
                     Text(track?.title ?: if (selected) "Tu reproducción online" else "Elige una canción",
@@ -116,41 +133,47 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, 
             }
             state.message?.let { Text(it, color = Muted, fontSize = 13.sp, lineHeight = 18.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
-            if (state.manualReconnect) TextButton(onClick = model::connectOnline, modifier = Modifier.fillMaxWidth()) {
+            if (network && state.manualReconnect) TextButton(onClick = model::connectOnline, modifier = Modifier.fillMaxWidth()) {
                 Text("Reconectar")
-            } else if (state.connected && transferable) TextButton(onClick = model::claimOnline, enabled = canAct,
+            } else if (state.connected && takeHere != null) TextButton(onClick = claim, enabled = canAct,
                 modifier = Modifier.fillMaxWidth()) { Text(takeHere) }
         }
     }
     if (panel != null) ExpandedPlayer(panel, show) { largeType ->
         if (panel != ListeningPanel.PLAYER && track != null) {
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                CatalogArtwork(track.cover, track.title, Modifier.size(40.dp), pixels = 128)
+                CurrentCover(track, Modifier.size(40.dp), pixels = 128)
                 Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
                     Text(track.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     TrackLinks(track, CreditLayout.BAR)
                 }
-                if (state.hasPlayer) PlayButton(playButton, toggle, Modifier.size(48.dp))
+                if (state.showToggle) PlayButton(playButton, toggle, Modifier.size(48.dp))
             }
             HorizontalDivider(color = Line)
         }
         state.message?.let { Text(it, fontSize = 13.sp, color = Muted, modifier = Modifier.padding(vertical = 4.dp)) }
-        if (state.manualReconnect) TextButton(onClick = model::connectOnline) { Text("Reconectar") }
-        else if (state.connected && transferable) TextButton(onClick = model::claimOnline, enabled = canAct) { Text(takeHere) }
+        if (network && state.manualReconnect) TextButton(onClick = model::connectOnline) { Text("Reconectar") }
+        else if (state.connected && takeHere != null) TextButton(onClick = claim, enabled = canAct) { Text(takeHere) }
         else if (state.connecting && panel != ListeningPanel.PLAYER) Text(status, color = Muted)
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val canSeek = state.canControl && track != null && track.id == snapshot?.track && track.durationMs > 0
             val seek = { ms: Long -> model.onlineControl("seek",
-                ms.coerceIn(0, track?.durationMs ?: 0), state.remote) }
+                ms.coerceIn(0, track?.durationMs ?: 0), tap) }
+            val saved = device?.original(snapshot?.track)
             when (panel) {
-                ListeningPanel.QUEUE -> QueuePanel(snapshot, repository, canAct, model::onlineQueueItem)
-                ListeningPanel.LYRICS -> LyricsPanel(snapshot?.track, state.positionMs, repository, if (canSeek) seek else null)
+                ListeningPanel.QUEUE -> if (!state.connected) PanelNotice("La cola necesita conexión al reproductor.")
+                    else QueuePanel(snapshot, repository, canAct, model::onlineQueueItem)
+                ListeningPanel.LYRICS -> when {
+                    network -> LyricsPanel(snapshot?.track, state.positionMs, repository, if (canSeek) seek else null)
+                    saved != null -> SavedLyricsPanel(saved, state.positionMs, null)
+                    else -> PanelNotice("No hay una letra guardada para esta canción.")
+                }
                 ListeningPanel.PLAYER -> {
                     // Keep the transport controls in reach before spending the remaining space on the cover.
                     val compact = largeType && maxWidth < 500.dp
                     val coverFraction = when {
                         compact -> .24f
-                        transferable -> .36f // Reserve room for the transfer action and a two-line title.
+                        takeHere != null -> .36f // Reserve room for the transfer action and a two-line title.
                         else -> .43f
                     }
                     val side = minOf(328.dp, maxWidth * .8f,
@@ -158,7 +181,7 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, 
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp, Alignment.CenterVertically),
                         horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (track != null) CatalogArtwork(track.cover, track.title, Modifier.size(side), pixels = 640)
+                        if (track != null) CurrentCover(track, Modifier.size(side), pixels = 640)
                         if (!selected) {
                             Text(status, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                             TextButton(onClick = { show(null) }) { Text("Volver al catálogo") }
@@ -175,11 +198,11 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, 
                             }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
                                 verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(onClick = { model.onlineControl("previous", remote = state.remote) }, enabled = state.canControl) {
+                                IconButton(onClick = { model.onlineControl("previous", tap = tap) }, enabled = state.canControl) {
                                     Icon(PreviousIcon, "Anterior", Modifier.size(30.dp))
                                 }
                                 PlayButton(playButton, toggle, Modifier.size(64.dp))
-                                IconButton(onClick = { model.onlineControl("next", remote = state.remote) }, enabled = state.canControl &&
+                                IconButton(onClick = { model.onlineControl("next", tap = tap) }, enabled = state.canControl &&
                                     (snapshot.index < snapshot.queue.lastIndex || snapshot.repeat == "all")) {
                                     Icon(NextIcon, "Siguiente", Modifier.size(30.dp))
                                 }
@@ -194,7 +217,7 @@ internal fun OnlinePlayer(state: OnlinePlaybackState, model: PlaybackViewModel, 
                                 })
                             }
                             if (snapshot.phase in setOf("error", "blocked")) OutlinedButton(
-                                onClick = { model.onlineControl("retry", remote = state.remote) }, enabled = state.canControl) { Text("Reintentar pista") }
+                                onClick = { model.onlineControl("retry", tap = tap) }, enabled = state.canControl) { Text("Reintentar pista") }
                             Text("${snapshot.index + 1} de ${snapshot.queue.size} canciones" + if (atEnd) " · Fin de la cola" else "",
                                 color = Muted, fontSize = 12.sp)
                         }

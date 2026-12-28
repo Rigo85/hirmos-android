@@ -47,7 +47,8 @@ interface OnlineGateway {
 
 /** Credentials are immutable request inputs, not a process-wide cookie jar. */
 class HirmosHttp(private val allowLabHttp: Boolean = false,
-    private val hasNetwork: () -> Boolean = { true }) : OnlineGateway {
+    private val hasNetwork: () -> Boolean = { true },
+    private val failedRead: (AccessRecord) -> Unit = {}) : OnlineGateway {
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .addNetworkInterceptor { chain ->
             val response = chain.proceed(chain.request())
@@ -275,6 +276,7 @@ class HirmosHttp(private val allowLabHttp: Boolean = false,
                     } catch (error: IOException) {
                         currentCoroutineContext().ensureActive()
                         outcome = "network"
+                        if (access != null && method == "GET") failedRead(access)
                         if (method != "GET" || attempt == 2) throw OnlineFailure(OnlineFailure.Kind.NETWORK)
                         // After a long pause several idle sockets can have expired together.
                         // Don't spend our only retry on another one. Active calls are unaffected.

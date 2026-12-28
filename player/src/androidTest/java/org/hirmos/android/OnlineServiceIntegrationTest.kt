@@ -10,6 +10,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.hirmos.android.downloads.ownerKey
 import org.hirmos.android.offline.LocalPhase
 import org.hirmos.android.network.*
@@ -57,6 +58,11 @@ class OnlineServiceIntegrationTest {
             await("Login completed") { !app.online.state.value.busy }
             assertEquals(app.online.state.value.message, AccessPhase.READY, app.online.state.value.phase)
             val access = requireNotNull(app.online.authenticatedAccess.value)
+            fun tapped(action: String? = null, position: Long? = null): Bundle =
+                requireNotNull(app.onlinePlayback.state.value.tap(access.ownerKey())).toBundle().apply {
+                    action?.let { putString("action", it) }
+                    position?.let { putLong("position", it) }
+                }
             assertEquals(email, access.session.account.email)
             assertEquals(origin, access.server)
             val http = HirmosHttp(true)
@@ -68,7 +74,7 @@ class OnlineServiceIntegrationTest {
             await("Real Socket.IO connection with numeric protocol 6") { app.onlinePlayback.state.value.connected && app.onlinePlayback.state.value.snapshot != null }
             command(controller, PlaybackService.SELECT_ALBUM, Bundle().apply { putString("albumId", album.id) })
             await("Album selection") { app.onlinePlayback.state.value.snapshot?.track == album.tracks[0].id && !app.onlinePlayback.state.value.busy }
-            if (!app.onlinePlayback.state.value.ownsAudio) command(controller, PlaybackService.ONLINE_CLAIM)
+            if (!app.onlinePlayback.state.value.ownsAudio) command(controller, PlaybackService.ONLINE_CLAIM, tapped())
             await("Native audio playing") { app.onlinePlayback.state.value.playing }
             val phone = controller
             checkMediaCard(phone, album.tracks[0])
@@ -84,10 +90,22 @@ class OnlineServiceIntegrationTest {
             val otherId = UUID.randomUUID().toString()
             val reduced = SnapshotReducer()
             val remoteClock = LeaseClock()
+            val route = MutableStateFlow<Long?>(null)
             remote = onMain { PlaybackSocket(access, otherId, true, remoteClock, scope,
-                { reduced.accept(it) }, { error("Remote socket failed: $it") }) }
+                { reduced.accept(it) }, { error("Remote socket failed: $it") }, route = route) }
+            await("Second device is offline") { remote.status.value == SocketStatus.DISCONNECTED }
+            val beforeConnection = requireNotNull(app.onlinePlayback.state.value.snapshot)
+            // A command issued without a route must not wait for the next connection.
+            val tap = async(start = CoroutineStart.UNDISPATCHED) {
+                remote.deliver(PlaybackCommand.create("claim", beforeConnection))
+            }
+            assertNull(withTimeout(1500) { tap.await() })
+            assertEquals(0L, remote.connectionId)
+            route.value = 1L
             await("Second device ready") { remote.status.value == SocketStatus.CONNECTED && reduced.value != null }
             onMain { remote.queueAccepted(remote.connectionId) }
+            assertEquals(beforeConnection.owner, onMain { reduced.value?.owner })
+            assertTrue(app.onlinePlayback.state.value.ownsAudio)
             // A real progress report can race the second device's initial snapshot.
             // Force that interleaving instead of relying on the timing of a raw socket.
             val beforeReport = requireNotNull(onMain { reduced.value })
@@ -131,13 +149,9 @@ class OnlineServiceIntegrationTest {
             val remoteController = requireNotNull(controller)
             suspend fun controlRenderer(action: String, index: Int, status: String, seek: Long? = null) {
                 val state = app.onlinePlayback.state.value
-                val target = requireNotNull(state.remote)
+                assertNotNull(state.remote)
                 assertTrue(state.canControl)
-                command(remoteController, PlaybackService.ONLINE_CONTROL, Bundle().apply {
-                    putString("action", action)
-                    putBundle("remote", target.toBundle())
-                    seek?.let { putLong("position", it) }
-                })
+                command(remoteController, PlaybackService.ONLINE_CONTROL, tapped(action, seek))
                 await("Both devices saw remote $action on the same renderer") {
                     val live = app.onlinePlayback.state.value
                     val result = live.snapshot ?: return@await false
@@ -169,11 +183,11 @@ class OnlineServiceIntegrationTest {
                     !live.playing && !live.busy && live.snapshot?.owner == otherId &&
                     live.snapshot.queueRevision == renderer.queueRevision && live.snapshot.anchor.epoch == renderer.anchor.epoch
             }
-            command(controller, PlaybackService.ONLINE_CLAIM)
+            command(controller, PlaybackService.ONLINE_CLAIM, tapped())
             await("Explicit return to Android") { app.onlinePlayback.state.value.ownsAudio && app.onlinePlayback.state.value.playing && !app.onlinePlayback.state.value.busy }
             command(controller, PlaybackService.SELECT_ALBUM, Bundle().apply { putString("albumId", album.id) })
             await("First track restarted") { app.onlinePlayback.state.value.snapshot?.track == album.tracks[0].id && app.onlinePlayback.state.value.playing && !app.onlinePlayback.state.value.busy }
-            command(controller, PlaybackService.ONLINE_CONTROL, Bundle().apply { putString("action", "seek"); putLong("position", 178_000) })
+            command(controller, PlaybackService.ONLINE_CONTROL, tapped("seek", 178_000))
             await("Seek close to natural end") { app.onlinePlayback.state.value.positionMs >= 177_000 && !app.onlinePlayback.state.value.busy }
             screen.close(); screen = null
             onMain { controller!!.release() }; controller = null
@@ -186,19 +200,19 @@ class OnlineServiceIntegrationTest {
             checkMediaCard(controller, album.tracks[1])
             command(controller, PlaybackService.ONLINE_REPEAT, Bundle().apply { putString("mode", "one") })
             await("Repeat one applied") { app.onlinePlayback.state.value.snapshot?.repeat == "one" && !app.onlinePlayback.state.value.busy }
-            command(controller, PlaybackService.ONLINE_CONTROL, Bundle().apply { putString("action", "seek"); putLong("position", 178_000) })
+            command(controller, PlaybackService.ONLINE_CONTROL, tapped("seek", 178_000))
             await("Second near end") { app.onlinePlayback.state.value.positionMs >= 177_000 && !app.onlinePlayback.state.value.busy }
             val execution = app.onlinePlayback.state.value.snapshot!!.anchor.instance
             await("Repeat one goes through server and restarts same track", 18_000) {
                 val state = app.onlinePlayback.state.value
                 state.snapshot?.anchor?.instance != execution && state.snapshot?.track == album.tracks[1].id && state.playing
             }
-            command(controller, PlaybackService.ONLINE_CONTROL, Bundle().apply { putString("action", "next") })
+            command(controller, PlaybackService.ONLINE_CONTROL, tapped("next"))
             await("Manual next advances while repeat one remains") {
                 app.onlinePlayback.state.value.snapshot?.track == album.tracks[2].id && app.onlinePlayback.state.value.playing && !app.onlinePlayback.state.value.busy
             }
             assertEquals("one", app.onlinePlayback.state.value.snapshot!!.repeat)
-            command(controller, PlaybackService.ONLINE_CONTROL, Bundle().apply { putString("action", "pause") })
+            command(controller, PlaybackService.ONLINE_CONTROL, tapped("pause"))
             await("Paused") { app.onlinePlayback.state.value.snapshot?.status == "paused" && !app.onlinePlayback.state.value.busy }
             checkMediaCard(controller, album.tracks[2])
             val pausedController = controller
@@ -229,13 +243,23 @@ class OnlineServiceIntegrationTest {
                 live.connected && live.snapshot?.queue == held.queue && live.snapshot.owner == null &&
                     !live.ownsAudio && !live.playing && !pausedController.isPlaying
             }
+            val free = requireNotNull(app.onlinePlayback.state.value.snapshot)
+            assertTrue(app.onlinePlayback.state.value.canResumeHere)
+            command(controller, PlaybackService.ONLINE_CONTROL, tapped("play"))
+            await("One Play resumes the confirmed occurrence on Android") {
+                val live = app.onlinePlayback.state.value
+                val resumed = live.snapshot ?: return@await false
+                live.ownsAudio && live.playing && !live.busy && resumed.session == free.session &&
+                    resumed.anchor == free.anchor.copy(epoch = free.anchor.epoch + 1) &&
+                    resumed.queue == free.queue && resumed.position == free.position
+            }
+            command(controller, PlaybackService.ONLINE_CONTROL, tapped("pause"))
+            await("Pause the test player") { !app.onlinePlayback.state.value.playing && !app.onlinePlayback.state.value.busy }
         } finally {
             onMain { remote?.close() }; scope.cancel()
-            controller?.let { player ->
-                if (app.offline.state.value.phase == LocalPhase.STANDARD) command(player, PlaybackService.LOCAL_SAMPLES)
-                onMain { player.release() }
-            }
+            controller?.let { player -> onMain { player.release() } }
             screen?.close()
+            app.stopService(android.content.Intent(app, PlaybackService::class.java))
             DeviceTest.shell("input keyevent 224"); DeviceTest.shell("wm dismiss-keyguard")
         }
     }

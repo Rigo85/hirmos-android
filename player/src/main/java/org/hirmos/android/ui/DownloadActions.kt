@@ -21,6 +21,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.hirmos.android.downloads.*
+import org.hirmos.android.network.Health
+import org.hirmos.android.network.ServerLink
 import org.hirmos.android.network.RemoteAlbum
 import org.hirmos.android.network.RemoteTrack
 import org.hirmos.android.offline.SavedGroup
@@ -34,9 +36,19 @@ internal val SavedIcon = outline("Saved") {
 }
 
 internal class DownloadActions(val controller: DownloadController, val owner: String,
-    val state: Downloads, val open: () -> Unit, val network: Boolean,
-    val playOffline: (Inventory, List<Original>, Int, SavedGroup) -> Unit) {
+    val state: Downloads, val open: () -> Unit, val network: Boolean, val remoteAudio: Boolean, val browsingLocal: Boolean,
+    val playOffline: (Inventory, List<Original>, Int, SavedGroup) -> Unit,
+    val link: ServerLink, val checkServer: () -> Unit) {
+    val offlineReason get() = if (link.noRoute) "Sin red" else when (link.failure) {
+        Health.TLS -> "No se pudo verificar la conexión segura"
+        Health.INVALID -> "La red no devolvió una respuesta de Hirmos"
+        Health.TEMPORARY -> "Hirmos no responde"
+        else -> if (link.restoring) "Comprobando conexión" else "Sin red"
+    }
+    val playLabel get() = if (remoteAudio) "Reproducir copia en este teléfono" else "Reproducir sin conexión"
+
     fun save(plan: SavePlan) {
+        if (!network) return
         controller.save(owner, plan)
         open()
     }
@@ -58,7 +70,7 @@ internal fun AlbumDownload(album: RemoteAlbum) {
         else -> "Ver descarga · " + previous.completed + "/" + previous.songs.size
     }
     TextButton(onClick = { if (start) actions.save(plan) else actions.open() },
-        enabled = !start || actions.state.enabled, modifier = Modifier.heightIn(min = 48.dp)) {
+        enabled = !start || (actions.state.enabled && actions.network), modifier = Modifier.heightIn(min = 48.dp)) {
         Icon(if (complete) SavedIcon else DownloadIcon, null, Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
         Text(label, fontSize = 14.sp, fontWeight = FontWeight.Bold)
@@ -79,7 +91,7 @@ internal fun TrackDownload(track: RemoteTrack) {
         else -> "Descargar "
     }
     Box {
-        IconButton(enabled = actions.state.enabled || original != null, onClick = {
+        IconButton(enabled = (actions.state.enabled && actions.network) || original != null, onClick = {
             when {
                 original == null -> actions.save(plan)
                 !independent && original.ready -> menu = true
@@ -91,7 +103,7 @@ internal fun TrackDownload(track: RemoteTrack) {
         }
         if (menu) DropdownMenu(expanded = true, onDismissRequest = { menu = false }, containerColor = SurfaceRaised) {
             DropdownMenuItem(text = { Text("Ver descargas") }, onClick = { menu = false; actions.open() })
-            DropdownMenuItem(text = { Text("Guardar también por separado") }, enabled = actions.state.enabled,
+            DropdownMenuItem(text = { Text("Guardar también por separado") }, enabled = actions.state.enabled && actions.network,
                 onClick = { menu = false; actions.save(plan) })
         }
     }

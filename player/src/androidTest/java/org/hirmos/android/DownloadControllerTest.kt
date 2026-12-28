@@ -44,9 +44,11 @@ class DownloadControllerTest {
             Received(9, MessageDigest.getInstance("SHA-256").digest(payload).hexDigest(), "audio/flac")
         })
         var assets: AssetReader? = null
+        var lookup: suspend (AccessRecord, String) -> RemoteAlbum = { _, _ -> error("Unexpected lookup") }
         val control = DownloadController(app, auth, CoroutineScope(job + Dispatchers.Main.immediate),
             { requests.add(it); accepted }, { unscheduled++ }, shelf,
-            AssetReader { access, row, part -> assets?.load(access, row, part) })
+            AssetReader { access, row, part -> assets?.load(access, row, part) },
+            albumReader = { record, id -> lookup(record, id) })
         suspend fun idle(id: String = owner) = control.state.first { it.enabled && it.owner == id }
         suspend fun scheduled() = control.state.first { it.scheduled }
         fun start(token: String, signal: CompletableDeferred<Unit>) =
@@ -64,6 +66,45 @@ class DownloadControllerTest {
                 }
             }
         } finally { db.close(); root.deleteRecursively() }
+    }
+
+    @Test fun creditRepairIsExplicitRetainsFilesAndCannotFinishUnderAnotherLogin() = test {
+        val album = RemoteAlbum("disc", "Album", "Band", 1, 2000, listOf(track.copy(albumId = "disc")))
+        val result = album.copy(artistId = "band")
+        control.save(owner, SavePlan.album(album))
+        scheduled()
+        val done = CompletableDeferred<Unit>()
+        assertTrue(start(requests.single(), done))
+        done.await()
+        val before = control.state.first { it.enabled && !it.preparing }.inventory!!
+        assertTrue(before.selections.single().info.needsCredit)
+        val entered = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        lookup = { _, _ ->
+            entered.complete(Unit)
+            withContext(NonCancellable) { finish.await() }
+            result
+        }
+        control.updateCredits()
+        entered.await()
+        val other = AccessRecord("https://other.example.test", session, "another-cookie")
+        auth.value = other
+        val different = idle(other.ownerKey())
+        assertTrue(different.inventory!!.songs.isEmpty())
+        finish.complete(Unit)
+        auth.value = access
+        assertTrue(idle().inventory!!.selections.single().info.needsCredit)
+        lookup = { record, id ->
+            assertSame(access, record)
+            assertEquals("disc", id)
+            result
+        }
+        control.updateCredits()
+        val after = idle().inventory!!
+        assertEquals(before.songs, after.songs)
+        assertEquals("band", after.selections.single().info.albumArtistId)
+        assertEquals(1, reads)
+        assertEquals(1, requests.size)
     }
 
     @Test fun newAudioAndAccountChangesAlwaysPreemptOptionalPreparation() = test {

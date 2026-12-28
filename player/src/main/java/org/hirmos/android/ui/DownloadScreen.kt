@@ -23,45 +23,6 @@ import kotlinx.coroutines.launch
 import org.hirmos.android.downloads.*
 import org.hirmos.android.network.ArtworkRef
 
-internal enum class DownloadView(val label: String) {
-    SAVES("Transferencias"), ALBUMS("Álbumes"), ARTISTS("Artistas"), SONGS("Canciones")
-}
-
-internal data class LocalRow(val id: String, val title: String, val subtitle: String, val tracks: List<Original>,
-    val saved: LocalSelection? = null)
-
-internal fun Inventory.linkedGroup(kind: MusicEntity, id: String): LocalRow? {
-    if (id.isBlank()) return null
-    val albums = kind == MusicEntity.ALBUM
-    val items = songs.values.filter {
-        it.owner == owner && it.ready && (if (albums) it.albumId else it.artistId) == id
-    }
-    return if (items.isEmpty()) null else groupRow(albums, id, items)
-}
-
-private fun Inventory.groupRow(albums: Boolean, id: String?, items: List<Original>): LocalRow {
-    val name = if (albums) items.first().album else items.first().artist
-    // Independent requests can be older than the full album. Preserve its explicit track order.
-    val order = if (albums && id != null) byKey["album:" + id]?.songs
-        ?.mapIndexed { index, original -> original.ref to index }?.toMap() else null
-    return LocalRow(id ?: "?", name.takeIf { id != null && it.isNotBlank() } ?: "Sin identificar",
-        songCount(items.size), if (order == null) items else items.sortedBy { order[it.ref] ?: Int.MAX_VALUE })
-}
-
-internal fun Inventory.rows(view: DownloadView, term: String): List<LocalRow> {
-    fun Original.matches() = term.isEmpty() || title.contains(term, true) || artist.contains(term, true) || album.contains(term, true)
-    if (view == DownloadView.SAVES) return selections.filter { selection ->
-        selection.info.title.contains(term, true) || selection.songs.any { it.matches() }
-    }.map { LocalRow(it.info.key, it.info.title, it.info.subtitle, it.songs, it) }
-    val ready = songs.values.filter { it.ready && it.matches() }
-    if (view == DownloadView.SONGS) return ready.map { LocalRow(it.ref, it.title, it.artist, listOf(it)) }
-        .sortedBy { it.title.lowercase() }
-    val albums = view == DownloadView.ALBUMS
-    return ready.groupBy { if (albums) it.albumId else it.artistId }.map { (id, items) ->
-        groupRow(albums, id, items)
-    }.sortedBy { it.title.lowercase() }
-}
-
 @Composable
 internal fun DownloadTabs(view: DownloadView, offline: Boolean = false, onChange: (DownloadView) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -93,15 +54,18 @@ internal fun DownloadTabs(view: DownloadView, offline: Boolean = false, onChange
 }
 
 @Composable
-internal fun DownloadScreen(modifier: Modifier) {
+internal fun DownloadScreen(modifier: Modifier, offlineVisit: Boolean) {
     val actions = LocalDownloads.current ?: return
     val state = actions.state
     val inventory = state.inventory
-    var view by rememberSaveable { mutableStateOf(DownloadView.SAVES) }
+    var view by rememberSaveable {
+        mutableStateOf(if (offlineVisit) DownloadView.ALBUMS else DownloadView.SAVES)
+    }
     var filter by rememberSaveable { mutableStateOf("") }
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf<LocalSelection?>(null) }
-    val rows = remember(inventory, view, filter) { inventory?.rows(view, filter.trim()).orEmpty() }
+    val library = remember(inventory) { inventory?.let(::DeviceLibrary) }
+    val rows = remember(library, view, filter) { library?.rows(view, filter).orEmpty() }
     val list = rememberLazyListState()
     val scroll = rememberCoroutineScope()
     Box(modifier, contentAlignment = Alignment.TopCenter) {
@@ -124,12 +88,19 @@ internal fun DownloadScreen(modifier: Modifier) {
                         }
                     }
                     ReportNote(actions.owner)
+                    RemoteWarning(actions)
                     if (view == DownloadView.SAVES && inventory != null && inventory.ready > 0) {
                         if (state.preparing) Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Preparando portadas y letras…", color = Muted, fontSize = 14.sp, modifier = Modifier.weight(1f))
                             TextButton(onClick = actions.controller::cancelAssets) { Text("Detener") }
-                        } else TextButton(onClick = actions.controller::prepareAll, enabled = state.enabled) {
+                        } else TextButton(onClick = actions.controller::prepareAll, enabled = state.enabled && actions.network) {
                             Text("Preparar portadas y letras")
+                        }
+                        if (inventory.selections.any { it.info.needsCredit }) {
+                            TextButton(onClick = actions.controller::updateCredits,
+                                enabled = state.enabled && !state.preparing && actions.network) { Text("Actualizar fichas") }
+                            Text("Completa los créditos de álbum que faltan. Se conservan los archivos y su orden.",
+                                color = Muted, fontSize = 13.sp)
                         }
                         state.assetNote?.let { Text(it, color = Muted, fontSize = 14.sp) }
                     }
@@ -162,10 +133,14 @@ internal fun DownloadScreen(modifier: Modifier) {
                     }
                     if (rows.isEmpty()) item { Text("Sin resultados.", color = Muted) }
                     for (row in rows) {
+                        val playable = row.playable(view, actions.owner)
+                        val play: ((Int) -> Unit)? = playable?.let { queue ->
+                            { index -> actions.playOffline(inventory, queue.tracks, index, queue.group) }
+                        }
                         val details = view != DownloadView.SONGS && row.tracks.size > 1
                         item(key = "row:" + row.id) {
                             DownloadRow(row, view, actions, if (details) ({ expanded = if (expanded == row.id) null else row.id }) else null,
-                                expanded == row.id, remove = { removing = it })
+                                expanded == row.id, play, remove = { removing = it })
                         }
                         if (details && expanded == row.id) {
                             items(row.tracks, key = { "track:" + it.ref }) { track ->
@@ -174,9 +149,14 @@ internal fun DownloadScreen(modifier: Modifier) {
                                     Icon(if (track.ready) SavedIcon else DownloadIcon,
                                         if (track.ready) "Descargada" else "Pendiente", Modifier.size(16.dp),
                                         tint = if (track.ready) Amber else Muted)
-                                    Column(Modifier.padding(start = 10.dp)) {
+                                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
                                         Text(track.title, fontSize = 14.sp)
                                         TrackLinks(track)
+                                    }
+                                    if (play != null && track.ready) {
+                                        IconButton(onClick = { playable.indexOf(track)?.let(play) }) {
+                                            Icon(PlayIcon, actions.playLabel + " · " + track.title, tint = Amber)
+                                        }
                                     }
                                 }
                             }
@@ -212,19 +192,21 @@ internal fun DownloadScreen(modifier: Modifier) {
 
 @Composable
 private fun DownloadRow(row: LocalRow, view: DownloadView, actions: DownloadActions, expand: (() -> Unit)?, expanded: Boolean,
-    remove: (LocalSelection) -> Unit) {
+    play: ((Int) -> Unit)?, remove: (LocalSelection) -> Unit) {
     val plan = row.saved
     val ready = row.tracks.count { it.ready }
-    val complete = ready == row.tracks.size
+    val complete = row.tracks.isNotEmpty() && ready == row.tracks.size
     val toggle = if (expanded) "Ocultar canciones" else "Mostrar canciones"
     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         val art = if (expand == null) Modifier else Modifier.clickable(onClick = expand, onClickLabel = toggle)
-        CatalogArtwork(ArtworkRef.parse(row.tracks.firstOrNull()?.cover), row.title, Modifier.size(48.dp).then(art), pixels = 128)
+        val image = row.image
+        if (image != null && image.ready) OfflineCover(image, Modifier.size(48.dp).then(art))
+        else CatalogArtwork(ArtworkRef.parse(image?.cover), row.title, Modifier.size(48.dp).then(art), pixels = 128)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             val album = plan?.info?.key?.takeIf { it.startsWith("album:") }?.removePrefix("album:")
             val titleLink = when (view) {
-                DownloadView.ALBUMS -> Modifier.musicLink(MusicEntity.ALBUM, row.tracks.firstOrNull()?.albumId)
-                DownloadView.ARTISTS -> Modifier.musicLink(MusicEntity.ARTIST, row.tracks.firstOrNull()?.artistId)
+                DownloadView.ALBUMS -> Modifier.musicLink(MusicEntity.ALBUM, row.reference)
+                DownloadView.ARTISTS -> Modifier.musicLink(MusicEntity.ARTIST, row.reference)
                 DownloadView.SAVES -> Modifier.musicLink(MusicEntity.ALBUM, album)
                 DownloadView.SONGS -> Modifier
             }
@@ -235,13 +217,9 @@ private fun DownloadRow(row: LocalRow, view: DownloadView, actions: DownloadActi
             }
             if (song != null) TrackLinks(song)
             else if (album != null) {
-                val navigation = LocalMusicNavigation.current
-                val openArtist = navigation.openAlbumArtist
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (row.subtitle.isNotBlank()) {
-                        val credit = if (album.isBlank() || openArtist == null) Modifier else Modifier.clickable(
-                            enabled = navigation.enabled, role = Role.Button, onClickLabel = MusicEntity.ARTIST.action,
-                        ) { openArtist(album, row.subtitle) }
+                        val credit = Modifier.musicLink(MusicEntity.ARTIST, plan.info.albumArtistId)
                         Text(row.subtitle, color = Muted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false).then(credit).heightIn(min = 24.dp).wrapContentHeight())
                         Text(" · ", color = Muted, fontSize = 13.sp)
@@ -254,6 +232,9 @@ private fun DownloadRow(row: LocalRow, view: DownloadView, actions: DownloadActi
             Icon(if (expanded) ExpandIcon else DownIcon, toggle, Modifier.size(19.dp), tint = Muted)
         }
         if (complete) Icon(SavedIcon, "Descargada", Modifier.size(19.dp), tint = Amber)
+        if (play != null) IconButton(onClick = { play(0) }) {
+            Icon(PlayIcon, actions.playLabel + " · " + row.title, tint = Amber)
+        }
     }
     if (plan != null) {
         val problem = row.tracks.firstNotNullOfOrNull { it.problem }
@@ -267,7 +248,7 @@ private fun DownloadRow(row: LocalRow, view: DownloadView, actions: DownloadActi
         if (problem != null) Text(problem.text, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             if (!complete && !actions.state.scheduled) {
-                TextButton(enabled = actions.state.enabled && wait == 0L, onClick = { actions.controller.resume(plan.info) }) {
+                TextButton(enabled = actions.state.enabled && actions.network && wait == 0L, onClick = { actions.controller.resume(plan.info) }) {
                     Text(if (wait > 0) "En $wait s" else "Continuar")
                 }
             } else Text(shortSize(row.tracks.filter { it.ready }.sumOf { it.bytes }), color = Muted, fontSize = 13.sp)

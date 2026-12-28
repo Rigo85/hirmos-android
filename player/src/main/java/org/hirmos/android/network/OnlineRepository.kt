@@ -14,7 +14,7 @@ sealed interface Detail {
     data class Album(override val key: Long, val album: RemoteAlbum, val focus: String?) : Detail
     // A link into the current profile's inventory, never an online playback selection.
     data class Saved(override val key: Long, val id: String, val isAlbum: Boolean,
-        val focus: String?, val reason: OnlineFailure.Kind) : Detail
+        val focus: String?, val reason: OnlineFailure.Kind? = null) : Detail
     data class Artist(override val key: Long, val info: ArtistDetail, val songs: SongPage?,
         val songError: String? = null) : Detail
     data class Style(override val key: Long, val genre: GenreDetail) : Detail
@@ -26,12 +26,18 @@ sealed interface Detail {
 data class OnlineState(
     val phase: AccessPhase = AccessPhase.INITIAL, val server: String = "", val account: Account? = null,
     val busy: Boolean = false, val message: String? = null, val retryAt: Long = 0,
+    val validatingSession: Boolean = false,
+    val reading: Boolean = false, val pending: Detail.Saved? = null, val failure: OnlineFailure.Kind? = null,
+    val searchTerm: String = "",
     val albums: List<RemoteAlbum> = emptyList(), val nextCursor: String? = null, val libraryLoaded: Boolean = false,
     val destination: Destination = Destination.HOME, val section: LibrarySection = LibrarySection.ALBUMS,
     val withAlbums: Boolean = false, val artists: ArtistPage? = null, val songs: SongPage? = null,
     val genres: List<Genre>? = null, val home: LibraryHome? = null, val results: LibraryResults? = null,
     val history: List<Detail> = emptyList(), val catalogRevision: Long = 0,
+    // Only navigation or an explicit filter changes the selected library. A radio event never does.
+    val deviceRoot: Boolean = false,
 ) {
+    val canNavigate get() = phase == AccessPhase.READY && (!busy || reading)
     val detail get() = history.lastOrNull()
     val album get() = (detail as? Detail.Album)?.album
     val focusTrackId get() = (detail as? Detail.Album)?.focus
@@ -45,6 +51,12 @@ data class OnlineState(
             LibrarySection.TRACKS -> songs != null
             LibrarySection.GENRES -> genres != null
         }
+    }
+    fun browsingSaved(network: Boolean): Boolean {
+        val page = detail
+        if (page != null) return page is Detail.Saved
+        val visible = if (destination == Destination.SEARCH) results?.term == searchTerm else loaded
+        return deviceRoot || (!network && !visible)
     }
     fun push(page: Detail) = copy(history = history.takeLast(11) + page)
 }
@@ -62,7 +74,9 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     internal var artworkPool = ArtworkPool(scope, ::artwork)
         private set
 
+    internal var lastSong: org.hirmos.android.online.LastSong? = null
     private fun replaceAccess(access: AccessRecord?) {
+        lastSong = null
         artworkPool.close()
         artworkPool = ArtworkPool(scope, ::artwork)
         credential.value = access
@@ -138,10 +152,16 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     }
     fun retrySession() {
         if (state.value.retryAt > now()) return
-        submit { record?.let { checkSession(it) } }
+        submit(session = true) { record?.let { checkSession(it) } }
     }
     private suspend fun checkSession(access: AccessRecord) {
-        val session = gateway.session(access)
+        // A read-only access check may yield immediately to an explicit offline entry.
+        mutable.value = state.value.copy(validatingSession = true)
+        val session = try { gateway.session(access) }
+        finally {
+            // Only the pending read may yield. Do not interrupt storage or session invalidation.
+            if (currentCoroutineContext().isActive) mutable.value = state.value.copy(validatingSession = false)
+        }
         currentCoroutineContext().ensureActive()
         if (session.account.id != access.session.account.id) throw OnlineFailure(OnlineFailure.Kind.ACCOUNT_CHANGED)
         if (session.expiresAt <= System.currentTimeMillis()) throw OnlineFailure(OnlineFailure.Kind.SESSION)
@@ -155,20 +175,59 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         if (next != null && (next == cursor || next.isBlank())) throw OnlineFailure(OnlineFailure.Kind.RESPONSE)
     }
 
-    fun navigate(destination: Destination, section: LibrarySection = state.value.section) {
-        if (!ready()) return
-        val before = state.value
-        mutable.value = before.copy(destination = destination, section = section, history = emptyList(), message = null)
-        if (destination == Destination.HOME && before.home != null) loadPage()
+    /** Only catalogue reads are replaceable. Account transitions and playback have separate lifetimes. */
+    fun cancelRead(): Boolean {
+        if (!state.value.reading || !state.value.canNavigate) return false
+        generation++
+        val old = work
+        work = null
+        old?.cancel()
+        mutable.value = state.value.copy(busy = false, reading = false, pending = null)
+        return true
     }
-    fun back(): Boolean {
+
+    fun navigate(destination: Destination, section: LibrarySection = state.value.section, device: Boolean = false) {
+        if (!state.value.canNavigate) return
+        cancelRead()
         val before = state.value
-        if (before.phase != AccessPhase.READY) return false
-        // Leaving a read-only page must never cancel session renewal or playback.
+        mutable.value = before.copy(destination = destination, section = section, history = emptyList(),
+            deviceRoot = device, message = null, failure = null)
+        if (!device && destination == Destination.HOME && before.home != null) loadPage()
+    }
+
+    fun selectDeviceRoot(selected: Boolean) {
+        if (!state.value.canNavigate || state.value.detail != null) return
+        cancelRead()
+        mutable.value = state.value.copy(deviceRoot = selected)
+    }
+
+    fun openSaved(id: String, isAlbum: Boolean, focus: String? = null) {
+        if (id.isBlank() || !state.value.canNavigate) return
+        cancelRead()
+        val snapshot = state.value
+        val current = snapshot.detail as? Detail.Saved
+        if (current?.id == id && current.isAlbum == isAlbum && current.focus == focus) return
+        mutable.value = snapshot.push(Detail.Saved(++generation, id, isAlbum, focus))
+            .copy(message = null, failure = null)
+    }
+
+    /** Resolve only a pending tap locally. A loaded page and its history survive any outage. */
+    fun useDevice() {
+        val before = state.value
+        if (!before.canNavigate) return
+        val target = before.pending
+        cancelRead()
+        if (target != null) openSaved(target.id, target.isAlbum, target.focus)
+    }
+
+    fun back(): Boolean {
+        if (state.value.phase != AccessPhase.READY) return false
+        if (cancelRead()) return true
+        val before = state.value
         if (before.busy) return true
         mutable.value = when {
-            before.detail != null -> before.copy(history = before.history.dropLast(1), message = null)
-            before.destination != Destination.HOME -> before.copy(destination = Destination.HOME, message = null)
+            before.detail != null -> before.copy(history = before.history.dropLast(1), message = null, failure = null)
+            before.destination != Destination.HOME -> before.copy(destination = Destination.HOME, message = null, failure = null)
             else -> return false
         }
         return true
@@ -243,11 +302,12 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         catch (_: OnlineFailure) { null } // The remote presentation is optional, never an audio permit.
     }
 
-    fun search(query: String) {
+    fun search(query: String, device: Boolean = false) {
         val term = query.trim()
-        if (term.length in 1..200 && ready()) {
-            navigate(Destination.SEARCH)
-            fetchResults(term, null)
+        if (term.length in 1..200 && state.value.canNavigate) {
+            navigate(Destination.SEARCH, device = device)
+            mutable.value = state.value.copy(searchTerm = term)
+            if (!device && ready()) fetchResults(term, null)
         }
     }
     fun openGenre(genre: Genre) {
@@ -312,8 +372,9 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     }
     fun openArtist(artist: ArtistCard) = openArtist(artist.id)
     fun openArtist(id: String) {
-        if (!ready()) return
-        submit { showArtist(requireNotNull(credential.value), id) }
+        if (!state.value.canNavigate || state.value.retryAt > now() || id.isBlank()) return
+        cancelRead()
+        submit(target = Detail.Saved(generation + 1, id, false, null)) { showArtist(requireNotNull(credential.value), id) }
     }
     private suspend fun <T : Any> readDetail(id: String, isAlbum: Boolean, focus: String? = null,
         read: suspend () -> T): T? = try {
@@ -321,8 +382,14 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     } catch (e: OnlineFailure) {
         currentCoroutineContext().ensureActive()
         if (e.kind != OnlineFailure.Kind.NETWORK && e.kind != OnlineFailure.Kind.UNAVAILABLE) throw e
-        mutable.value = state.value.push(Detail.Saved(generation, id, isAlbum, focus, e.kind))
-            .copy(retryAt = now() + e.retryAfterMs)
+        val before = state.value
+        val current = before.detail as? Detail.Saved
+        // "Ver ficha online" may fail repeatedly. Update the notice in place so one
+        // Back still reaches the previous screen and the current scroll position survives.
+        val local = if (current?.id == id && current.isAlbum == isAlbum && current.focus == focus)
+            before.copy(history = before.history.dropLast(1) + current.copy(reason = e.kind))
+        else before.push(Detail.Saved(generation, id, isAlbum, focus, e.kind))
+        mutable.value = local.copy(retryAt = now() + e.retryAfterMs)
         null
     }
     private suspend fun showArtist(access: AccessRecord, id: String) {
@@ -377,8 +444,9 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     internal fun openAlbumArtist(id: String, credit: String) = readAlbum(id, null, credit)
 
     private fun readAlbum(id: String, focusTrackId: String?, credit: String?) {
-        if (state.value.phase != AccessPhase.READY || state.value.retryAt > now()) return
-        submit {
+        if (!state.value.canNavigate || state.value.retryAt > now() || id.isBlank()) return
+        cancelRead()
+        submit(target = if (credit == null) Detail.Saved(generation + 1, id, true, focusTrackId) else null) {
             val access = requireNotNull(record)
             val album = readDetail(id, isAlbum = true, focus = focusTrackId) { gateway.album(access, id) } ?: return@submit
             currentCoroutineContext().ensureActive()
@@ -426,12 +494,14 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         mutable.value = OnlineState(phase = AccessPhase.LOGIN, server = state.value.server, account = retained?.session?.account, busy = true)
         storage { store.write(retained) }
     }
-    private fun submit(replace: Boolean = false, action: suspend () -> Unit) {
+    private fun submit(replace: Boolean = false, session: Boolean = false,
+        target: Detail.Saved? = null, action: suspend () -> Unit) {
         if (parked || !replace && state.value.busy) return
         val old = work
         if (replace) old?.cancel()
         val own = ++generation
-        mutable.value = mutable.value.copy(busy = true, message = null)
+        val reading = !replace && !session && state.value.phase == AccessPhase.READY
+        mutable.value = mutable.value.copy(busy = true, validatingSession = false, reading = reading, pending = target, message = null, failure = null)
         work = scope.launch {
             try {
                 if (replace) old?.join()
@@ -447,11 +517,12 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
                     (record?.cookie != null && state.value.phase != AccessPhase.READY)) {
                     mutable.value = mutable.value.copy(phase = AccessPhase.UNREACHABLE)
                 }
-                mutable.value = mutable.value.copy(message = e.userMessage, retryAt = now() + e.retryAfterMs)
+                mutable.value = mutable.value.copy(message = e.userMessage, failure = e.kind, retryAt = now() + e.retryAfterMs)
             } catch (e: IllegalArgumentException) {
+                ensureActive()
                 mutable.value = mutable.value.copy(phase = if (state.value.phase == AccessPhase.INITIAL) AccessPhase.LOGIN else state.value.phase,
                     message = e.message ?: "Revisa los datos ingresados.")
-            } finally { if (generation == own) mutable.value = mutable.value.copy(busy = false) }
+            } finally { if (generation == own) mutable.value = mutable.value.copy(busy = false, validatingSession = false, pending = null, reading = false) }
         }
     }
     private suspend fun <T> storage(block: () -> T): T = try { withContext(Dispatchers.IO) { block() } }

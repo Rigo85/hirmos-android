@@ -84,7 +84,7 @@ class OfflineDeliveryTest {
 
     @Test fun cancelledOrLateReplyCannotAcknowledgeAnotherModeAndKeepsTheSameIds() = local {
         val original = heard()
-        save(point(), listOf(original), listOf("other","track-reference"))
+        save(point(), listOf(original), LocalOrder(listOf("other","track-reference")))
         var authorized = true
         val sent = mutableListOf<Heard>()
         val sender = ListenDelivery(this, { _, batch ->
@@ -97,8 +97,8 @@ class OfflineDeliveryTest {
         val other = AccessRecord("https://elsewhere.example.test", session.session, session.cookie)
         sender.deliver(other) { true }
         assertEquals(1, sent.size)
-        assertTrue(restore(other.ownerKey()).ids.isEmpty())
-        assertEquals(SavedQueue(listOf("other","track-reference"), point()), restore(owner))
+        assertTrue(restore(other.ownerKey()).order.ids.isEmpty())
+        assertEquals(SavedQueue(LocalOrder(listOf("other","track-reference")), point()), restore(owner))
         ListenDelivery(this, { _, batch ->
             sent += batch
             BatchAck(batch.map { it.id }, emptyMap())
@@ -150,6 +150,33 @@ class OfflineDeliveryTest {
         assertEquals(all.first(), db.rows().batch(owner, clock + 3600000).single().report())
     }
 
+    @Test fun v1DatabaseKeepsItsOrderPositionAndUnsentListensWhenUpgraded() = runBlocking {
+        val context = test.targetContext
+        val filename = "offline-test-" + UUID.randomUUID() + ".db"
+        val original = heard()
+        try {
+            // Frozen OfflineLedger v1 schema. No migration helper and no destructive fallback.
+            context.openOrCreateDatabase(filename, 0, null).use { db ->
+                db.execSQL("CREATE TABLE IF NOT EXISTS `queue_entries` (`owner` TEXT NOT NULL, `position` INTEGER NOT NULL, `reference` TEXT NOT NULL, PRIMARY KEY(`owner`, `position`))")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `checkpoints` (`owner` TEXT NOT NULL, `current` TEXT NOT NULL, `positionMs` INTEGER NOT NULL, `repeatMode` INTEGER NOT NULL, `executionId` TEXT NOT NULL, `startedAt` INTEGER, PRIMARY KEY(`owner`))")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `listens` (`owner` TEXT NOT NULL, `id` TEXT NOT NULL, `executionId` TEXT NOT NULL, `reference` TEXT NOT NULL, `startedAt` INTEGER NOT NULL, `at` INTEGER NOT NULL, `heardMs` INTEGER NOT NULL, `retryAt` INTEGER NOT NULL, `held` TEXT, PRIMARY KEY(`owner`, `id`))")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_listens_owner_held_retryAt` ON `listens` (`owner`, `held`, `retryAt`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `delivery_limits` (`owner` TEXT NOT NULL, `until` INTEGER NOT NULL, PRIMARY KEY(`owner`))")
+                db.execSQL("INSERT INTO queue_entries VALUES (?,0,'first'), (?,1,'track-reference')", arrayOf(owner, owner))
+                db.execSQL("INSERT INTO checkpoints VALUES (?, 'track-reference',5000,2,?,?)", arrayOf<Any>(owner, execution, epoch))
+                db.execSQL("INSERT INTO listens VALUES (?,?,?,'track-reference',?,?,5000,0,NULL)",
+                    arrayOf<Any>(owner, original.id, execution, epoch, original.at))
+                db.version = 1
+            }
+            val store = ListeningStore(Room.databaseBuilder(context, OfflineLedger::class.java, filename).build())
+            try {
+                assertEquals(SavedQueue(LocalOrder(listOf("first", "track-reference")), point()), store.restore(owner))
+                assertEquals(original, store.db.rows().batch(owner, Long.MAX_VALUE).single().report())
+            } finally { store.closeForTest(); store.db.close() }
+        } finally { context.deleteDatabase(filename) }
+        Unit
+    }
+
     @Test fun actualSqliteReopenRestoresQueueExecutionAndPendingReportsByOwner() = runBlocking {
         val context = test.targetContext
         val filename = "offline-test-" + UUID.randomUUID() + ".db"
@@ -157,14 +184,16 @@ class OfflineDeliveryTest {
         val original = heard()
         var store = open()
         try {
-            store.save(point(), listOf(original), listOf("first","track-reference"))
-            store.save(point().copy(positionMs = 5100), emptyList())
+            val order = LocalOrder(listOf("first", "track-reference", "fourth", "third"),
+                listOf("first", "track-reference", "third", "fourth"), shuffled = true)
+            store.save(point().copy(shuffled = true), listOf(original), order)
+            store.save(point().copy(positionMs = 5100, shuffled = true), emptyList())
             store.refresh(owner)
             store.closeForTest()
             store.db.close()
             store = open()
-            assertEquals(point().copy(positionMs = 5100), store.restore(owner).current)
-            assertEquals(listOf("first","track-reference"), store.restore(owner).ids)
+            assertEquals(point().copy(positionMs = 5100, shuffled = true), store.restore(owner).current)
+            assertEquals(order, store.restore(owner).order)
             assertEquals(original, store.db.rows().batch(owner, epoch + 10000).single().report())
             val other = ownerKey(session.server, UUID.randomUUID().toString())
             assertNull(store.restore(other).current)
