@@ -1,0 +1,39 @@
+name: Informar de un problema
+description: Algo falla al usar Hirmos en Android.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Este informe será público. Omite direcciones privadas, cuentas, tokens,
+        registros completos y capturas que identifiquen a otras personas.
+  - type: input
+    id: device
+    attributes:
+      label: Modelo del dispositivo, versión de Android y versión de Hirmos
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: ¿Dónde se reproduce la música?
+      options:
+        - En el teléfono con conexión
+        - En el teléfono desde Descargas
+        - En otro dispositivo con control remoto
+        - No hay reproducción o no corresponde
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: ¿Qué hiciste y qué ocurrió?
+      description: Si es relevante, indica la red utilizada y si la pantalla estaba bloqueada.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: ¿Qué esperabas que ocurriera?
+    validations:
+      required: true

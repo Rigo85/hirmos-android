@@ -1,0 +1,17 @@
+name: Proponer una mejora
+description: Sugiere una función o una mejora del cliente Android.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: ¿Qué te gustaría hacer y qué te lo impide hoy?
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: ¿Cómo debería funcionar?
+      description: Si ya lo usas en la versión web, describe los pasos.
+    validations:
+      required: true

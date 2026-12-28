@@ -9,17 +9,30 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+// Untagged builds keep the installed test app's identity. Only a tagged release
+// can use the distribution package. Never let it opt into the emulator transport.
+val labHttp = providers.gradleProperty("hirmosLabHttp").orNull?.toBooleanStrict() ?: false
+val distribution = providers.gradleProperty("hirmosReleaseTag").orNull?.let { tag ->
+    require(!labHttp) { "Distribution builds require HTTPS" }
+    val match = Regex("""v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})""")
+        .matchEntire(tag) ?: error("Expected a stable tag vMAJOR.MINOR.PATCH")
+    val (major, minor, patch) = match.destructured
+    require(major.toInt() <= 2099) { "Version exceeds the supported Android versionCode range" }
+    val code = major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
+    require(code > 0) { "v0.0.0 is not a release" }
+    tag.drop(1) to code
+}
+
 android {
     namespace = "org.hirmos.android"
     compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig {
-        // Temporary, isolated technical build. Not the final distribution identity.
         applicationId = "org.example.hirmos.lab"
         minSdk = 29
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0-lab"
-        buildConfigField("boolean", "ALLOW_LAB_HTTP", providers.gradleProperty("hirmosLabHttp").orElse("false").get().toBoolean().toString())
+        buildConfigField("boolean", "ALLOW_LAB_HTTP", labHttp.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions {
@@ -27,11 +40,25 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { compose = true; buildConfig = true }
+    if (labHttp) {
+        for (build in listOf("debug", "release")) {
+            sourceSets.getByName(build).res.directories.add("src/labHttp/res")
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+}
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    distribution?.let { (name, code) ->
+        variant.applicationId.set("org.hirmos.android")
+        variant.outputs.forEach { output ->
+            output.versionName.set(name)
+            output.versionCode.set(code)
         }
     }
 }
