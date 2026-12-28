@@ -130,6 +130,7 @@ class OnlineAccessTest {
             assertEquals(Health.LIVE, probe.check(origin).health)
             assertEquals(Health.INVALID, probe.check(origin).health)
             assertEquals(2, server.requestCount)
+            assertEquals("Hirmos-Android", server.takeRequest(2, TimeUnit.SECONDS)!!.headers["User-Agent"])
         }
     }
 
@@ -144,6 +145,7 @@ class OnlineAccessTest {
             assertNotNull(access.cookie)
             val login = server.takeRequest(2, TimeUnit.SECONDS)!!
             assertEquals("POST", login.method)
+            assertEquals("Hirmos-Android", login.headers["User-Agent"])
             assertNull(login.headers["Cookie"])
             server.enqueue(reply(200, json()).build())
             assertEquals(account, http.session(access).account)

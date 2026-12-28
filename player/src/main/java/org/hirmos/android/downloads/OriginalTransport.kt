@@ -9,6 +9,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.hirmos.android.network.AccessRecord
+import org.hirmos.android.network.HIRMOS_USER_AGENT
 import org.hirmos.android.network.HirmosHttp
 import org.hirmos.android.network.ServerAddress
 import java.io.File
@@ -63,7 +64,7 @@ internal class OriginalTransport(private val allowLabHttp: Boolean = false) : Or
         if (cookie == null || !cookie.matches(url)) throw TransferFailure(Problem.ACCESS)
         val request = Request.Builder().url(url).header("Cookie", cookie.name + "=" + cookie.value)
             .header("Accept-Encoding", "identity").header("Cache-Control", "no-store")
-            .header("User-Agent", "Hirmos-Android-Lab").build()
+            .header("User-Agent", HIRMOS_USER_AGENT).build()
         val started = SystemClock.elapsedRealtime()
         for (attempt in 1..2) {
             ensureActive()

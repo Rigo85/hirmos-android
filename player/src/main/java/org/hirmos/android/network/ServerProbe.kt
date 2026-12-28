@@ -33,7 +33,7 @@ internal class ServerProbe(private val allowLabHttp: Boolean, private val timeou
             catch (_: IllegalArgumentException) { return HealthResult(Health.INVALID) }
         val request = Request.Builder().url(server.path("health", "live"))
             .header("Accept", "application/json").header("Cache-Control", "no-cache, no-store")
-            .header("User-Agent", "Hirmos-Android").build()
+            .header("User-Agent", HIRMOS_USER_AGENT).build()
         // Also bound dispatcher wait and DNS. Cancel the underlying call on timeout or a profile/route change.
         return withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { continuation ->

@@ -22,6 +22,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.random.Random
 
+internal const val HIRMOS_USER_AGENT = "Hirmos-Android"
+
 interface OnlineGateway {
     suspend fun login(server: ServerAddress, email: String, password: String, previous: AccessRecord?): AccessRecord
     suspend fun session(access: AccessRecord): SessionInfo
@@ -218,7 +220,7 @@ class HirmosHttp(private val allowLabHttp: Boolean = false,
         val url = server.path(*path.toTypedArray()).newBuilder().apply { query.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         val accept = if (imageSize != null || asset == DownloadAsset.COVER)
             "image/webp,image/jpeg,image/png,image/avif,image/gif" else "application/json"
-        val builder = Request.Builder().url(url).header("Accept", accept).header("User-Agent", "Hirmos-Android-Lab")
+        val builder = Request.Builder().url(url).header("Accept", accept).header("User-Agent", HIRMOS_USER_AGENT)
         if (operation == "offline") builder.header("x-hirmos-account-id", requireNotNull(access).session.account.id)
         if (asset != null) builder.header("Cache-Control", "no-store")
         if (tag != null) builder.header("If-None-Match", tag)

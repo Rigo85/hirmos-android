@@ -203,6 +203,7 @@ class OriginalShelfTest {
         assertFalse(root.walk().any { it.isFile })
         repeat(2) {
             val sent = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("Hirmos-Android", sent.headers["User-Agent"])
             assertNull(sent.headers["Range"])
             assertEquals("identity", sent.headers["Accept-Encoding"])
             assertNotNull(sent.headers["Cookie"])
