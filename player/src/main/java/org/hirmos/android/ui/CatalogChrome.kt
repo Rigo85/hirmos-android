@@ -212,6 +212,7 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
         favorites = model::onlineFavorites,
         playlist = model::onlinePlaylist,
         single = model::onlineSingle,
+        search = model::onlineSearch,
         claim = { model.claimOnline(tap) },
         openPlayer = { panel = ListeningPanel.PLAYER },
         toggle = { model.onlineControl(if (it) "pause" else "play", tap = tap) },
@@ -221,7 +222,7 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
         reference?.track, playback.transferLabel(), playback.showToggle, playback.canToggle, frozen,
         now?.queue?.firstOrNull { it.id == now.anchor.item }?.playlistItem,
         now?.takeIf { network && playback.connected && it.queue.isNotEmpty() }?.let { QueueToSave(it.queueRevision, it.anchor.item) },
-        stopped = now?.status == "stopped")
+        stopped = now?.status == "stopped", supportsPlayNow = now?.supportsPlayNow == true)
     val favoriteActions = remember(state, available, repository) { FavoriteActions(state, available, repository) }
     val playlistTools = remember(repository, available, state.playlistNotice) {
         PlaylistTools(repository.lists, available, state.playlistNotice)

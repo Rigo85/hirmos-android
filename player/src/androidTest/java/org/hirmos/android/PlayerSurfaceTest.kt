@@ -62,7 +62,7 @@ class PlayerSurfaceTest {
         CatalogPlayback(song.id, current, true, song, null, true, true),
         CatalogControls({ fail("changed context") }, { _, _ -> fail("changed context") },
             { _, _ -> fail("changed context") }, { fail("changed context") },
-            { fail("changed context") }, { fail("changed context") }, { toggle.set(it) }, {}, {}), navigation)
+            { fail("changed context") }, { fail("changed context") }, { toggle.set(it) }, {}, {}, { fail("changed context") }), navigation)
 
     private fun render(block: @Composable () -> Unit, check: () -> Unit) {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->

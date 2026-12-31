@@ -132,9 +132,11 @@ class OnlineCoordinator(
     fun owns(snapshot: PlaybackSnapshot? = current): Boolean = snapshot != null && !stopped && !blocked &&
         snapshot.owner == deviceId && permitEpoch == snapshot.anchor.epoch && clock.remaining(snapshot.expiresAt) > 0
 
+    private fun hasRemoteLease(state: PlaybackSnapshot?): Boolean =
+        active && state?.owner != null && state.owner != deviceId && clock.remaining(state.expiresAt) > 0
+
     private fun remoteTarget(state: PlaybackSnapshot? = current): RemoteTarget? {
-        if (!active || state?.track == null || state.owner == null || state.owner == deviceId ||
-            clock.remaining(state.expiresAt) == 0L) return null
+        if (state?.track == null || !hasRemoteLease(state)) return null
         return RemoteTarget(state.session, state.anchor)
     }
 
@@ -166,8 +168,14 @@ class OnlineCoordinator(
         val target = projection.state.value.remote
         execute(userIntent = target == null, expected = expected, remote = target, build = build)
     }
-    fun selectTrack(id: String) {
+    fun selectTrack(id: String, playNow: Boolean = false) {
         require(id.length in 1..2048)
+        val basis = current
+        if (playNow && (basis?.supportsPlayNow != true || !connected)) {
+            update(message = "Vuelve a conectar antes de elegir la canción.")
+            return
+        }
+        if (playNow && basis?.status != "stopped" && basis?.track == id) return
         if (work?.isActive == true) {
             update(message = "El reproductor sigue ocupado. Vuelve a elegir la canción.")
             return
@@ -175,7 +183,13 @@ class OnlineCoordinator(
         keepQueue()
         cancelPendingEnd()
         discardPrediction()
-        select { PlaybackCommand.create("select", it) { put("trackRef", id) } }
+        if (playNow) {
+            // An empty queue can still belong to another renderer until its lease expires.
+            val keepRemote = hasRemoteLease(basis)
+            execute(userIntent = !keepRemote, expected = basis?.anchor, remote = remoteTarget(basis)) {
+                PlaybackCommand.playNow(it, id, keepRemote)
+            }
+        } else select { PlaybackCommand.create("select", it) { put("trackRef", id) } }
     }
     fun selectQueueItem(choice: QueueChoice) {
         val basis = current
@@ -363,7 +377,9 @@ class OnlineCoordinator(
                 val actual = when {
                     remote != null && action != "seek" -> null
                     action == "previous" && owns(before) -> failurePending?.position ?: audio.position
-                    action == "pause" -> failurePending?.position ?: position
+                    action == "pause" && owns(before) -> failurePending?.position
+                        ?: audio.position.takeIf { loaded == before.anchor && before.status == "playing" }
+                    action == "pause" -> null
                     else -> position
                 }
                 actual?.let { put("positionMs", it.coerceIn(0, 86_400_000)) }
@@ -668,6 +684,10 @@ class OnlineCoordinator(
                             return@withTimeout
                         }
                         val error = reply.optJSONObject("error")?.optString("code")
+                        if (command.event == "playback:queue-edit") {
+                            update(message = queueError(error, reply.optJSONObject("error")?.opt("message")))
+                            return@withTimeout
+                        }
                         if (error == "FAVORITES_NOT_READY" || error == "PLAYLIST_NOT_READY") {
                             keepQueue()
                             val detail = reply.optJSONObject("error")?.opt("message") as? String
@@ -767,9 +787,19 @@ class OnlineCoordinator(
             // Ownership is fenced even while the metadata lookup has not loaded a player.
             // A later snapshot on the same epoch cannot undo a loss of permission.
             if (old?.session != null && old.session != next.session || !owns(next)) permitEpoch = null
+            val finishPause = old?.status == "playing" && next.status == "paused" && next.phase == "paused" &&
+                old.session == next.session && old.anchor == next.anchor && owns(next) &&
+                loaded == next.anchor && !pauseRequested && failurePending == null && ended != next.anchor
             current = next
             resumePendingEnd()
-            reconcile(); scheduleFailure(); next
+            reconcile()
+            if (finishPause) {
+                // A remote pause carries no audio position. Do not wait for a full heartbeat.
+                lastReport = clock.monotonic() - 5_000
+                reportIfDue(next, clock.monotonic())
+            }
+            scheduleFailure()
+            next
         } } catch (e: CancellationException) { throw e }
         catch (_: Exception) { terminal("El servidor envió un estado incompatible. Actualiza la aplicación."); null }
     }
@@ -874,9 +904,14 @@ class OnlineCoordinator(
         if (audio.playing && position > lastPosition + 100) { lastAdvance = now; lastPosition = position }
         if (loaded == state.anchor && state.status == "playing" && state.phase !in setOf("error", "blocked") && !pauseRequested && !audio.suppressed &&
             !audio.ended && failurePending == null && now - lastAdvance > 25_000) audioFailed("service_unavailable")
+        reportIfDue(state, now)
+        update()
+    }
+
+    private fun reportIfDue(state: PlaybackSnapshot, now: Long) {
         // A background heartbeat has no user to warn. Once the new queue is authoritative,
         // send the current position on the next tick, never a report for the old connection.
-        if (connected && now - lastReport >= 5000 && work?.isActive != true && loaded == state.anchor &&
+        if (connected && owns(state) && now - lastReport >= 5000 && work?.isActive != true && loaded == state.anchor &&
             state.phase !in setOf("error", "blocked") && ended != state.anchor && failurePending == null) {
             lastReport = now
             execute(expected = state.anchor, reporting = true) { before -> PlaybackCommand.create("update", before) {
@@ -886,7 +921,6 @@ class OnlineCoordinator(
                 put("renderPhase", when { audio.playing -> "playing"; audio.buffering -> "buffering"; else -> "paused" })
             } }
         }
-        update()
     }
     private fun update(busy: Boolean = projection.state.value.busy, connected: Boolean = this.connected,
         message: String? = projection.state.value.message, reporting: Boolean = busy && projection.state.value.reporting) {

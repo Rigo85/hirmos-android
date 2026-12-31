@@ -107,6 +107,22 @@
     "expectedStatus": "playing",
     "operation": { "action": "select", "itemId": "20000000-0000-4000-8000-000000000002" }
   },
+  "playNow": {
+    "commandId": "50000000-0000-4000-8000-000000000003",
+    "expectedRevision": 1,
+    "expectedQueueRevision": 1,
+    "currentQueueItemId": "20000000-0000-4000-8000-000000000001",
+    "playbackInstanceId": "40000000-0000-4000-8000-000000000001",
+    "expectedStatus": "playing",
+    "operation": {
+      "action": "play-now",
+      "trackRef": "search-reference",
+      "sessionId": "30000000-0000-4000-8000-000000000001",
+      "keepRemote": true,
+      "leaseEpoch": 1,
+      "attempt": 1
+    }
+  },
   "ended": {
     "commandId": "50000000-0000-4000-8000-000000000001",
     "expectedRevision": 1,
@@ -126,6 +142,7 @@
   },
   "playback": {
     "protocolVersion": 6,
+    "supportsPlayNow": true,
     "sessionId": "30000000-0000-4000-8000-000000000001",
     "revision": 1,
     "queueRevision": 1,

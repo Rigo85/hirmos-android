@@ -29,12 +29,12 @@ internal fun albumCount(count: Int) = if (count == 1) "1 álbum" else "$count á
 internal data class CatalogPlayback(val track: String?, val playing: Boolean, val canPlay: Boolean,
     val current: RemoteTrack?, val transfer: String?, val showToggle: Boolean, val canToggle: Boolean,
     val lastPosition: Long? = null, val playlistItem: String? = null, val queue: QueueToSave? = null,
-    val stopped: Boolean = false)
+    val stopped: Boolean = false, val supportsPlayNow: Boolean = false)
 internal class CatalogControls(val play: (RemoteTrack) -> Unit, val album: (String, Boolean) -> Unit,
     val favorites: (String?, Boolean) -> Unit,
     val playlist: (PlaylistSelection) -> Unit,
     val list: (SongChoice) -> Unit, val single: (String) -> Unit, val toggle: (Boolean) -> Unit, val claim: () -> Unit,
-    val openPlayer: () -> Unit)
+    val openPlayer: () -> Unit, val search: (String) -> Unit)
 internal class CatalogActions(val repository: OnlineRepository, val enabled: Boolean,
     val playback: CatalogPlayback, val controls: CatalogControls, val navigation: MusicNavigation)
 
@@ -137,14 +137,19 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
                 onAlbum -> actions.controls.play(track.copy(albumId = albumId))
                 section == "favorites" -> actions.controls.favorites(track.id, false)
                 source != null -> actions.controls.list(SongChoice(source.first, source.second, index, track.id, tracks.size))
+                section == "results" && actions.playback.supportsPlayNow -> actions.controls.search(track.id)
                 section == "results" -> actions.controls.play(track)
                 else -> actions.controls.single(track.id)
             }
         }
         val play = action.run
         val enabled = action.enabled
-        val label = if (action.intent == SongIntent.SELECT && section == "results" && album != null)
-            "Reproducir desde" else action.label
+        val label = when {
+            action.intent != SongIntent.SELECT || section != "results" -> action.label
+            actions.playback.supportsPlayNow -> "Reproducir ahora"
+            album != null -> "Reproducir desde"
+            else -> action.label
+        }
         val link = Modifier.clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = play)
         SongRow(track.title, time(track.durationMs), current || focused, titleAction = link,
             modifier = Modifier.background(if (focused) MaterialTheme.colorScheme.primaryContainer else Background,

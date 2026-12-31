@@ -1396,12 +1396,81 @@ class OnlinePlaybackTest {
         h.await { h.view.state.value.replaceQueueRevision == null && !h.view.state.value.busy }
     }
 
+    @Test fun searchUsesOneAnchoredCommandAndNeverStealsTheOutput() = trial { h ->
+        h.emit(wire(1, OTHER))
+        onMain { h.coordinator.selectTrack("b", playNow = true) }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+        h.emit(wire(2, OTHER).put("supportsPlayNow", true))
+        onMain { h.coordinator.selectTrack("b", playNow = true) }
+        val request = h.next()
+        assertEquals("playback:queue-edit", request.command.event)
+        val operation = JSONObject(request.command.body).getJSONObject("operation")
+        assertEquals("play-now", operation.getString("action"))
+        assertEquals("b", operation.getString("trackRef"))
+        assertTrue(operation.getBoolean("keepRemote"))
+        request.ack.complete(reply(wire(3, OTHER, second = true).put("supportsPlayNow", true)))
+        h.await { !h.view.state.value.busy }
+        assertFalse(h.audio.wantsPlayback)
+        assertEquals(0, h.audio.loads)
+        onMain { h.coordinator.selectTrack("b", playNow = true) }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+
+    @Test fun searchKeepsTheLeaseOfAnEmptyRemoteQueue() = trial { h ->
+        h.emit(wire(1, OTHER).put("supportsPlayNow", true)
+            .put("currentQueueItemId", JSONObject.NULL).put("currentTrackRef", JSONObject.NULL)
+            .put("playbackInstanceId", JSONObject.NULL).put("status", "stopped")
+            .put("renderPhase", "paused").put("queue", JSONArray()))
+        assertNull(h.view.state.value.remote)
+        onMain { h.coordinator.selectTrack("a", playNow = true) }
+        val request = h.next()
+        val body = JSONObject(request.command.body)
+        assertTrue(body.isNull("currentQueueItemId"))
+        assertTrue(body.getJSONObject("operation").getBoolean("keepRemote"))
+        request.ack.complete(reply(wire(2, OTHER).put("queueRevision", 2).put("supportsPlayNow", true)))
+        h.await { !h.view.state.value.busy }
+        assertEquals(0, h.audio.loads)
+    }
+
+    @Test fun localPauseFreezesTheActualPositionAndRemotePauseGetsAnImmediateReport() = trial { h ->
+        h.start()
+        onMain { h.audio.position = 4000; h.coordinator.control("pause") }
+        val pause = h.next()
+        assertEquals(4000L, JSONObject(pause.command.body).getLong("positionMs"))
+        assertFalse(h.audio.wantsPlayback)
+        fun paused(revision: Int, ms: Long) = wire(revision, DEVICE).put("status", "paused")
+            .put("renderPhase", "paused").put("positionMs", ms)
+        pause.ack.complete(reply(paused(3, 4000)))
+        h.await { !h.view.state.value.busy }
+        h.emit(wire(4, DEVICE).put("positionMs", 4000))
+        h.await { h.audio.wantsPlayback }
+        onMain { h.audio.position = 5500 }
+        h.emit(paused(5, 4000))
+        val last = h.next()
+        assertEquals("playback:update", last.command.event)
+        val body = JSONObject(last.command.body)
+        assertEquals("paused", body.getString("status"))
+        assertEquals(5500L, body.getLong("positionMs"))
+        assertEquals(5L, body.getLong("expectedRevision"))
+        assertFalse(h.audio.wantsPlayback)
+        last.ack.complete(reply(paused(6, 5500)))
+        h.await { !h.view.state.value.busy }
+        assertTrue(h.transport.requests.tryReceive().isFailure)
+    }
+
     @Test fun nativeQueueSelectionMatchesThePublicContract() {
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context
         val fixture = JSONObject(context.assets.open("online-contract.json").bufferedReader().use { it.readText() })
         val snapshot = requireNotNull(SnapshotReducer().accept(fixture.getJSONObject("playback")))
         val withRepeat = snapshot.copy(queue = snapshot.queue.take(1) + QueueEntry(ITEM_B, snapshot.track!!))
         val actual = JSONObject(PlaybackCommand.selectItem(withRepeat, QueueChoice(withRepeat, ITEM_B)).body)
+        val now = JSONObject(PlaybackCommand.playNow(snapshot, "search-reference", true).body)
+        val sample = fixture.getJSONObject("playNow")
+        assertEquals(sample.keys().asSequence().toSet(), now.keys().asSequence().toSet())
+        for (name in sample.keys()) if (name != "commandId") assertEquals(sample[name].toString(), now[name].toString())
+        assertTrue(runCatching { PlaybackCommand.playNow(snapshot, snapshot.track, true) }.isFailure)
+        val legacy = requireNotNull(SnapshotReducer().accept(fixture.getJSONObject("playback").apply { remove("supportsPlayNow") }))
+        assertFalse(legacy.supportsPlayNow)
         val expected = fixture.getJSONObject("selectItem")
         assertEquals(expected.keys().asSequence().toSet(), actual.keys().asSequence().toSet())
         for (name in expected.keys()) if (name != "commandId") assertEquals(expected[name].toString(), actual[name].toString())

@@ -26,9 +26,13 @@ discografía y artistas relacionados cuando el servidor los proporciona.
   Si ese archivo ya está sonando, ⏸ lo pausa y ▶ lo reanuda donde quedó,
   incluso cuando suena en otro equipo. Para abrir su ficha, toca el nombre
   del álbum. Si falta ese crédito y se conoce el disco, busca **Ir al álbum** en **⋮**.
-- **Buscar** consulta el catálogo del servidor. Al elegir otra pista con
-  álbum, la reproducción continúa desde ella en el orden de ese disco.
-  Las canciones sin álbum se seleccionan individualmente.
+- En **Buscar**, pulsa ▶ para escuchar la canción ahora. Si es nueva, se
+  coloca justo detrás de la actual y al terminar vuelven a sonar las que
+  estaban pendientes. Si ya estaba en la cola, saltas a su lugar. La pista
+  actual se pausa o se reanuda sin volver al inicio. Se mantienen la salida
+  de audio y la repetición que elegiste. Para reproducir un disco completo,
+  abre su ficha. Con servidores anteriores, **Reproducir desde** sigue el
+  álbum de la canción cuando está disponible.
 - Con red, pulsa ▶ en **Populares**, en las canciones de un artista o en un género
   para reproducir las pistas cargadas en el orden de esa lista. En un
   álbum puedes reproducir en orden o elegir **Aleatorio**.
@@ -490,9 +494,10 @@ Desde la raíz del proyecto Android, indica el directorio compilado.
 HIRMOS_CONTRACTS_DIR=../hirmos/packages/contracts/dist node tools/verify-online-contract.mjs
 ```
 
-Si la versión del servidor todavía no exporta `playbackControlSchema`, añade
-`--legacy-v6` al comando. La salida identifica expresamente qué validación
-de la confirmación de cola no puede hacer esa versión del servidor.
+Para probar un servidor v6 anterior a la operación `play-now`, añade
+`--legacy-v6` al comando. Esa comprobación exige que el servidor anterior
+rechace la orden nueva. Si tampoco exporta `playbackControlSchema`, el
+verificador avisa que falta la validación del fin de pista.
 
 `OnlinePlaybackTest` cubre el cierre del WebSocket por el servidor,
 autoridad de reproducción, estados parciales y antiguos, confirmación

@@ -539,7 +539,7 @@ class PlaybackService : MediaSessionService() {
                             showOnlineMessage("Favoritos cambió. Vuelve a elegir la canción.")
                         else target.selectContext(FavoriteSelection(args.getBoolean("shuffle"), id))
                     }
-                    single != null -> target.selectTrack(single)
+                    single != null -> target.selectTrack(single, playNow = args.getBoolean("playNow"))
                     song != null -> {
                         val selection = song.resolve(app.online.state.value.detail)
                         if (selection != null) target.selectContext(selection)

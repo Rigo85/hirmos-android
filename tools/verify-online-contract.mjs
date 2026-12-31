@@ -84,6 +84,17 @@ lyricsResponseSchema.parse(fixture.lyrics);
 resolveTracksRequestSchema.parse({references:[tracks[0].id,'another']});
 resolveTracksResponseSchema.parse({tracks,failures:[{reference:'another',code:'timeout',retryAfterMs:1000}]});
 assert.deepEqual(queueEditSchema.parse(fixture.selectItem),fixture.selectItem);
+if (process.argv.includes('--legacy-v6')) {
+  assert.equal(queueEditSchema.safeParse(fixture.playNow).success, false);
+} else {
+  assert.equal(playbackSnapshotSchema.parse(fixture.playback).supportsPlayNow,true);
+  assert.deepEqual(queueEditSchema.parse(fixture.playNow),fixture.playNow);
+  for (const key of ['sessionId','keepRemote','leaseEpoch','attempt','trackRef']) {
+    const command=structuredClone(fixture.playNow);
+    delete command.operation[key];
+    assert.equal(queueEditSchema.safeParse(command).success,false);
+  }
+}
 const prepared = playbackSnapshotSchema.parse({
   ...fixture.playback, currentQueueItemId: null, playbackInstanceId: null, currentTrackRef: null,
   status: 'stopped', renderPhase: 'unknown', queuePastCount: 1, queueManuallyEdited: true,

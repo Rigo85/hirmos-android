@@ -20,7 +20,7 @@ data class PlaybackSnapshot(
     val manuallyEdited: Boolean, val failureCode: String?, val retryAt: Long?,
     val observedAt: Long? = null, val pastCount: Int = 0, val undo: QueueUndo? = null,
     val failures: List<AudioNotice> = emptyList(), val activeFailureId: String? = null,
-    val recoveryDeadline: Long? = null,
+    val recoveryDeadline: Long? = null, val supportsPlayNow: Boolean = false,
 ) {
     val index get() = queue.indexOfFirst { it.id == anchor.item }
     val upcomingStart get() = if (anchor.item == null) pastCount else index + 1
@@ -91,7 +91,8 @@ class SnapshotReducer {
             nullableText(json, "leaseExpiresAt")?.let { Instant.parse(it).toEpochMilli() }, repeat,
             json.optBoolean("queueManuallyEdited", false), failure?.code, retryAt,
             nullableText(json, "positionObservedAt")?.let { Instant.parse(it).toEpochMilli() },
-            pastCount, undo, notices, active, deadline).also { value = it }
+            pastCount, undo, notices, active, deadline,
+            json.opt("supportsPlayNow") == true).also { value = it }
     }
     private fun nullableId(json: JSONObject, key: String) = nullableText(json, key)?.let(::uuid)
     private fun nullableText(json: JSONObject, key: String) = if (json.isNull(key)) null else json.getString(key)
@@ -101,6 +102,14 @@ class SnapshotReducer {
 /** Captured once per logical operation, including across an ACK retry. */
 data class PlaybackCommand(val event: String, val body: String) {
     companion object {
+        internal fun playNow(snapshot: PlaybackSnapshot, track: String, keepRemote: Boolean): PlaybackCommand {
+            require(snapshot.supportsPlayNow && track.length in 1..2048)
+            require(snapshot.status == "stopped" || snapshot.track != track)
+            return queueCommand(snapshot, JSONObject().put("action", "play-now").put("trackRef", track)
+                .put("sessionId", snapshot.session).put("keepRemote", keepRemote)
+                .put("leaseEpoch", snapshot.anchor.epoch).put("attempt", snapshot.anchor.attempt))
+        }
+
         fun selectItem(snapshot: PlaybackSnapshot, choice: QueueChoice): PlaybackCommand {
             require(choice.matches(snapshot))
             return queueCommand(snapshot, JSONObject().put("action", "select").put("itemId", choice.item))

@@ -224,6 +224,10 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         command(name, args)
     }
     fun onlineSingle(id: String) = selectOnline(PlaybackService.SELECT_TRACK, Bundle().apply { putString("trackId", id) })
+    fun onlineSearch(id: String) = selectOnline(PlaybackService.SELECT_TRACK, Bundle().apply {
+        putString("trackId", id)
+        putBoolean("playNow", true)
+    })
     fun onlineQueueItem(choice: QueueChoice) = command(PlaybackService.SELECT_QUEUE_ITEM, choice.toBundle())
     internal fun onlineQueueEdit(profile: String, edit: QueueEdit) {
         val token = playback.edits.offer(profile, edit)
