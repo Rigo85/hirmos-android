@@ -6,7 +6,14 @@ data class LyricWord(val text: String, val startMs: Long, val endMs: Long?)
 data class LyricLine(val text: String, val startMs: Long?, val words: List<LyricWord> = emptyList())
 
 /** Same time convention as the web client. Preserve display order including untimed lines. */
-class Lyrics(val lines: List<LyricLine>, val synced: Boolean, val adjustmentMs: Long, val temporary: Boolean) {
+class Lyrics private constructor(val lines: List<LyricLine>, val synced: Boolean, val adjustmentMs: Long, val temporary: Boolean,
+    private val timeline: List<Pair<Long, Int>>) {
+    constructor(lines: List<LyricLine>, synced: Boolean, adjustmentMs: Long, temporary: Boolean) :
+        this(lines, synced, adjustmentMs, temporary, if (!synced) emptyList() else lines.mapIndexedNotNull { index, line ->
+            line.startMs?.let { it to index }
+        }.sortedBy { it.first })
+    internal fun withAdjustment(value: Long) = if (value == adjustmentMs) this
+        else Lyrics(lines, synced, value.coerceIn(-30_000L, 30_000L), temporary, timeline)
     internal val quality get() = when {
         lines.none { it.text.isNotBlank() } -> 0
         !synced -> 1
@@ -14,9 +21,6 @@ class Lyrics(val lines: List<LyricLine>, val synced: Boolean, val adjustmentMs: 
             it.words.joinToString("") { word -> word.text } == it.text } -> 3
         else -> 2
     }
-    private val timeline = if (!synced) emptyList() else lines.mapIndexedNotNull { index, line ->
-        line.startMs?.let { it to index }
-    }.sortedBy { it.first }
 
     fun activeLine(playbackMs: Long): Int {
         val elapsed = playbackMs + adjustmentMs

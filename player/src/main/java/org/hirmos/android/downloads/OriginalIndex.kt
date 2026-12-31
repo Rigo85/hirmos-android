@@ -5,6 +5,7 @@ import androidx.room.*
 import org.hirmos.android.network.AccessRecord
 import org.hirmos.android.network.RemoteAlbum
 import org.hirmos.android.network.RemoteTrack
+import org.hirmos.android.network.validPlaylistId
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -54,6 +55,13 @@ internal data class SavePlan(val key: String, val title: String, val subtitle: S
         require(songs.distinctBy { it.id }.size == songs.size)
     }
     companion object {
+        const val FAVORITES = "favorites:favorites"
+        fun playlist(id: String): String {
+            require(validPlaylistId(id))
+            return "playlist:$id"
+        }
+        fun personal(key: String) = key.startsWith("playlist:") && validPlaylistId(key.removePrefix("playlist:"))
+        fun snapshot(key: String) = key == FAVORITES || personal(key)
         fun track(track: RemoteTrack) = SavePlan("track:" + track.id, track.title, track.artist, listOf(track))
         fun album(album: RemoteAlbum): SavePlan {
             require(album.songCount == album.tracks.size && album.tracks.all { it.albumId == album.id })
@@ -72,6 +80,11 @@ internal data class Inventory(val owner: String, val songs: Map<String, Original
     val bytes = songs.values.filter { it.ready }.sumOf { it.bytes }
     val byKey = selections.associateBy { it.info.key }
     val memberships = selections.flatMap { it.songs }.groupingBy { it.ref }.eachCount()
+    val keptBy by lazy {
+        selections.filter { it.info.owner == owner && !it.info.key.startsWith("track:") }
+            .flatMap { group -> group.songs.map { it.ref to group.info.title } }
+            .groupBy({ it.first }, { it.second })
+    }
 }
 
 @Dao

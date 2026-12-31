@@ -6,6 +6,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 /** An origin, never an arbitrary URL supplied by metadata or a redirect. */
 class ServerAddress private constructor(val url: HttpUrl) {
     val origin: String get() = url.toString().removeSuffix("/")
+    val recoveryPage: String get() = path("recuperar").toString()
     fun path(vararg segments: String): HttpUrl = url.newBuilder().apply {
         segments.forEach { addPathSegment(it) }
     }.build()

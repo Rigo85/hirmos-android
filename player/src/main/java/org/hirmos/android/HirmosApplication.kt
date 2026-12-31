@@ -33,9 +33,11 @@ class HirmosApplication : Application() {
     val online by lazy { OnlineRepository(http,
         KeystoreAccessStore(this), onlineScope, BuildConfig.ALLOW_LAB_HTTP) }
     internal val downloads by lazy { DownloadController(this, online.authenticatedAccess, onlineScope,
-        assets = AssetReader(http::downloadAsset), albumReader = http::album) }
+        assets = AssetReader(http::downloadAsset), albumReader = http::album, selectionReader = http,
+        canRemove = { offline.state.value.phase == org.hirmos.android.offline.LocalPhase.STANDARD }) }
     internal val ledger by lazy { ListeningStore(OfflineLedger.open(this)) }
     internal val offline = OfflineSession()
+    internal val volume = org.hirmos.android.playback.EngineVolume()
     private val delivery by lazy { ListenDelivery(ledger, http::offline) }
     private var sending: Job? = null
     internal fun reportOnline() {

@@ -245,7 +245,9 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
     }
     override suspend fun deliver(command: PlaybackCommand): JSONObject? = withTimeoutOrNull(12_000) {
         val issuedOn = connectionId
-        for (attempt in 1..2) {
+        // The coordinator owns the two sends across reconnects, resyncs and revision conflicts.
+        val attempts = if (command.event == "playback:failure") 1 else 2
+        for (attempt in 1..attempts) {
             if (closed || !reachable() || status.value != SocketStatus.CONNECTED || issuedOn != connectionId)
                 return@withTimeoutOrNull null
             val result = CompletableDeferred<JSONObject?>()
@@ -267,9 +269,10 @@ class PlaybackSocket(access: AccessRecord, deviceId: String, allowLabHttp: Boole
             if (reply != null) return@withTimeoutOrNull reply
             if (reachable()) checkServer()
             log("ack_timeout_$attempt")
-            if (attempt == 1) delay(250L + kotlin.random.Random.nextLong(250))
+            if (attempt < attempts) delay(250L + kotlin.random.Random.nextLong(250))
         }
-        sync(); null
+        if (attempts > 1) sync()
+        null
     }
     override fun close() {
         if (closed) return

@@ -28,7 +28,7 @@ class OriginalShelfTest {
     private val response = MockResponse.Builder().addHeader("x-hirmos-account-id", account.id)
         .addHeader("Content-Type", "audio/flac").body(payload).build()
     private fun session(server: MockWebServer) = AccessRecord(
-        ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true).origin,
+        ServerAddress.parse(server.loopbackUrl, true).origin,
         SessionInfo(account, System.currentTimeMillis() + 60_000), "hirmos_session=test; Path=/; HttpOnly")
     private class Lab(val root: File, val db: OriginalIndex, val server: MockWebServer, val access: AccessRecord) {
         val owner = access.ownerKey()
@@ -41,7 +41,7 @@ class OriginalShelfTest {
         val db = Room.inMemoryDatabaseBuilder(context, OriginalIndex::class.java).build()
         try {
             MockWebServer().use { server ->
-                server.start()
+                server.startLoopback()
                 withTimeout(20_000) { Lab(dir, db, server, session(server)).body() }
             }
         } finally { db.close(); dir.deleteRecursively() }
@@ -67,6 +67,7 @@ class OriginalShelfTest {
         assertEquals(before.songs, after.songs)
         assertEquals(before.selections.single().songs, after.selections.single().songs)
         assertEquals(current.copy(albumArtistId = "artist"), after.selections.single().info)
+        shelf.pause(owner)
         shelf.remove(after.selections.single().info)
         assertFalse(shelf.fillCredit(owner, current, credited))
         assertTrue(snapshot.selections.isEmpty())
@@ -100,7 +101,7 @@ class OriginalShelfTest {
         val assets = shelf.assets
         for (bad in listOf(reply("image/jpeg", art(), "other"), reply("image/svg+xml", "<svg/>".toByteArray()),
             reply("image/jpeg", "<html>".toByteArray()), reply("image/jpeg", ByteArray(2_097_153)),
-            MockResponse.Builder().code(302).addHeader("Location", server.url("/redirect").toString()).build())) {
+            MockResponse.Builder().code(302).addHeader("Location", server.loopbackUrl + "redirect").build())) {
             server.enqueue(bad)
             assertTrue(runCatching { assets.prepare(access, file, reader) { true } }.isFailure)
             assertNull(assets.cover(file, 128))
@@ -172,7 +173,14 @@ class OriginalShelfTest {
         assets.prepare(access, row, AssetReader { _, _, part ->
             if (part == DownloadAsset.COVER) art() else lines(2)
         }) { true }
-        shelf.remove(snapshot.byKey.getValue("album:album").info)
+        val active = snapshot
+        val albumSelection = active.byKey.getValue("album:album").info
+        // A second song is still queued. Reject the removal until the transfer is paused.
+        assertTrue(runCatching { shelf.remove(albumSelection) }.exceptionOrNull() is SelectionChanged)
+        assertEquals(active.selections, snapshot.selections)
+        assertEquals(active.songs, snapshot.songs)
+        shelf.pause(owner)
+        shelf.remove(albumSelection)
         assertEquals(3, root.walk().count { it.isFile })
         assertNotNull(assets.cover(row, 640))
         assertTrue(assets.lyrics(row)!!.synced)
@@ -208,6 +216,80 @@ class OriginalShelfTest {
             assertEquals("identity", sent.headers["Accept-Encoding"])
             assertNotNull(sent.headers["Cookie"])
         }
+    }
+
+    @Test fun removalPreviewsUseExplicitGroupsAndStaleMembershipsAbortTheWholeBatch() = test {
+        shelf.keep(owner, SavePlan.album(album))
+        val pending = snapshot.removal(setOf("album:album"))!!
+        assertTrue(pending.inProgress)
+        assertTrue(runCatching { shelf.remove(pending) }.isFailure)
+        repeat(2) { server.enqueue(response); assertTrue(next()) }
+        val pair = setOf("album:album", SavePlan.FAVORITES)
+        shelf.keep(owner, SavePlan(SavePlan.FAVORITES, "Favorites", "Local", listOf(track)))
+        val earlier = snapshot.removal(pair)!!
+        assertEquals(2L * payload.length, earlier.bytes)
+        assertEquals(0L, snapshot.removal(setOf(SavePlan.FAVORITES))!!.bytes)
+        shelf.keep(owner, SavePlan.track(track))
+        val now = snapshot
+        assertTrue(runCatching { shelf.remove(earlier) }.exceptionOrNull() is SelectionChanged)
+        assertEquals(now, snapshot)
+        val current = now.removal(pair)!!
+        assertEquals(1L * payload.length, current.bytes)
+        assertEquals(1, current.shared)
+        var checks = 0
+        assertTrue(runCatching { shelf.remove(current) { ++checks == 1 } }.isFailure)
+        assertEquals(2, checks)
+        assertEquals(now, snapshot)
+        assertEquals(payload, shelf.localFile(owner, second.id)?.readText())
+        val other = ownerKey(access.server, UUID.randomUUID().toString())
+        shelf.keep(other, SavePlan.album(album))
+        val elsewhere = shelf.inventory(other)
+        val after = shelf.remove(current)
+        assertEquals(listOf("track:track-a"), after.byKey.keys.toList())
+        assertEquals(payload, shelf.localFile(owner, track.id)?.readText())
+        assertNull(shelf.localFile(owner, second.id))
+        assertEquals(elsewhere, shelf.inventory(other))
+        assertTrue(current.complete(after))
+    }
+
+    @Test fun replacementWithIdenticalByteCountOrMissingOriginalRequiresNewReview() = test {
+        shelf.keep(owner, SavePlan.album(album))
+        repeat(2) { server.enqueue(response); assertTrue(next()) }
+        val keys = setOf("album:album")
+        val first = snapshot.removal(keys)!!
+        shelf.keep(owner, SavePlan.album(album))
+        val recent = snapshot.removal(keys)!!
+        assertNotEquals(first, recent)
+        assertEquals(first.bytes, recent.bytes)
+        assertTrue(runCatching { shelf.remove(first) }.exceptionOrNull() is SelectionChanged)
+        val before = snapshot
+        shelf.localFile(owner, second.id)!!.delete()
+        assertTrue(runCatching { shelf.remove(recent) }.exceptionOrNull() is SelectionChanged)
+        assertEquals(before, snapshot)
+        assertEquals(payload, shelf.localFile(owner, track.id)?.readText())
+        shelf.recover(owner, true)
+        assertEquals(FileState.FAILED, snapshot.songs[second.id]?.state)
+        assertTrue(runCatching { shelf.remove(recent) }.exceptionOrNull() is SelectionChanged)
+        assertTrue(shelf.remove(snapshot.removal(keys)!!).songs.isEmpty())
+    }
+
+    @Test fun failedFileRemovalCanBeReconciledAndDoesNotAdvertiseSuccess() = test {
+        shelf.keep(owner, SavePlan.track(track))
+        server.enqueue(response)
+        assertTrue(next())
+        val audio = shelf.localFile(owner, track.id)!!
+        val part = File(audio.parentFile, audio.nameWithoutExtension + ".part")
+        assertTrue(part.mkdir())
+        val obstruction = File(part, "file").also { it.writeText("local") }
+        val target = snapshot.removal(setOf("track:track-a"))!!
+        assertTrue(runCatching { shelf.remove(target) }.isFailure)
+        assertTrue(audio.isFile)
+        assertNull(shelf.localFile(owner, track.id))
+        assertTrue(obstruction.delete())
+        shelf.recover(owner, true)
+        assertFalse(audio.exists())
+        assertTrue(snapshot.selections.isEmpty())
+        assertTrue(snapshot.songs.isEmpty())
     }
 
     @Test fun guardAgainstOtherAccountsServersAndStaleSelections() = test {

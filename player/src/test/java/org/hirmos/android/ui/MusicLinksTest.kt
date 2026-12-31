@@ -14,8 +14,86 @@ class MusicLinksTest {
     private val selection = LocalSelection(Selection("owner", "album:album", "Album", "Various"), listOf(first, second))
     private val inventory = Inventory("owner", listOf(second, other, first).associateBy { it.ref }, listOf(selection))
 
+    @Test fun savedFavoritesPreserveSnapshotOrderAcrossAlbumsAndNeverIncludePendingSongs() {
+        val pending = first.copy(ref = "p", state = FileState.PAUSED)
+        val plan = LocalSelection(Selection("owner", SavePlan.FAVORITES, "Favoritos", ""), listOf(other, pending, second))
+        val shelf = inventory.copy(songs = inventory.songs + (pending.ref to pending), selections = listOf(selection, plan))
+        val playlist = shelf.rows(DownloadView.PLAYLISTS, "second").single()
+        assertEquals(3, playlist.total)
+        assertEquals(listOf(other, second), playlist.tracks)
+        val playable = playlist.playable(DownloadView.PLAYLISTS, "owner")!!
+        assertEquals(playable, shelf.rows(DownloadView.SAVES, "Favoritos").single().playable(DownloadView.SAVES, "owner"))
+        assertEquals(1, playable.indexOf(second))
+        assertNull(playable.indexOf(pending))
+        assertNull(playlist.playable(DownloadView.PLAYLISTS, "unrelated"))
+        assertTrue(shelf.rows(DownloadView.PLAYLISTS, "unknown").isEmpty())
+        assertTrue(inventory.rows(DownloadView.PLAYLISTS, "").isEmpty())
+    }
+
+    @Test fun distinctListsAndFavoritesCanShareANameAndFilesWithoutSharingOrder() {
+        val key = SavePlan.playlist("12345678-1234-4567-8abc-000000000001")
+        val list = LocalSelection(Selection("owner", key, "Favoritos", ""), listOf(second, first))
+        val likes = LocalSelection(Selection("owner", SavePlan.FAVORITES, "Favoritos", ""), listOf(first, second))
+        val otherOwner = list.copy(info = list.info.copy(owner = "another",
+            key = SavePlan.playlist("12345678-1234-4567-8abc-000000000003")))
+        val stale = list.copy(info = list.info.copy(key = "playlist:bad"))
+        val data = inventory.copy(selections = listOf(list, likes, otherOwner, stale))
+        val rows = data.rows(DownloadView.PLAYLISTS, "")
+        assertEquals(listOf(key, SavePlan.FAVORITES), rows.map { it.id })
+        val play = rows.first().playable(DownloadView.PLAYLISTS, "owner")!!
+        assertEquals(listOf(second, first), play.tracks)
+        assertTrue(play.group.matches(data, listOf(second.ref, first.ref)))
+        assertFalse(play.group.matches(data, listOf(first.ref, second.ref)))
+        assertNull(rows.first().playable(DownloadView.PLAYLISTS, "another"))
+    }
+
+    @Test fun playlistSnapshotIsBoundToItsOwnerRequestAndReadySubset() {
+        val key = SavePlan.playlist("12345678-1234-4567-8abc-000000000002")
+        val list = LocalSelection(Selection("owner", key, "Mi lista", ""), listOf(first, second.copy(state = FileState.PAUSED)))
+        val data = inventory.copy(selections = listOf(list))
+        val row = data.rows(DownloadView.PLAYLISTS, "").single()
+        assertEquals(2, row.total)
+        val playable = row.playable(DownloadView.PLAYLISTS, "owner")!!
+        assertEquals(listOf(first), playable.tracks)
+        assertTrue(playable.group.matches(data, listOf(first.ref)))
+        assertFalse(playable.group.copy(selectionRequest = "old").matches(data, listOf(first.ref)))
+        assertFalse(playable.group.copy(id = SavePlan.FAVORITES).matches(data, listOf(first.ref)))
+        assertFalse(playable.group.matches(data, listOf(first.ref, second.ref)))
+    }
+
+    @Test fun downloadedFavoritesRequireTheSameRequestOrderedMembersAndOwnerAtDelivery() {
+        val plan = LocalSelection(Selection("owner", SavePlan.FAVORITES, "Favoritos", ""), listOf(other, second))
+        val shelf = inventory.copy(selections = listOf(plan))
+        val session = OfflineSession()
+        session.show(LocalView(LocalPhase.STANDARD))
+        val entry = SavedGroup(SavePlan.FAVORITES, false, selectionRequest = plan.info.requestId)
+        assertNull(session.offerFromCatalog(shelf, listOf(first), 0, entry))
+        assertNull(session.offerFromCatalog(shelf, plan.songs.reversed(), 0, entry))
+        assertNull(session.offerFromCatalog(shelf, plan.songs, 0, entry.copy(selectionRequest = "old")))
+        assertNull(session.offerFromCatalog(shelf, plan.songs, 0, entry.copy(isAlbum = true)))
+        val token = session.offerFromCatalog(shelf, plan.songs, 1, entry)!!
+        val choice = session.takeForEntry(token, "owner")!!
+        assertEquals(listOf(other.ref, second.ref), choice.ids)
+        assertEquals(1, choice.start)
+        assertTrue(entry.matches(shelf, choice.ids))
+        assertFalse(entry.matches(shelf.copy(owner = "other"), choice.ids))
+        assertFalse(entry.matches(shelf.copy(selections = listOf(plan.copy(info = plan.info.copy(requestId = "new")))), choice.ids))
+        assertFalse(entry.matches(shelf.copy(selections = emptyList()), choice.ids))
+    }
+
+    @Test fun savedPlaylistsWithTheSameMembersHaveIndependentOrderEvenDuringShuffle() {
+        val tracks = listOf(first, second, other)
+        val order = LocalOrder.start(tracks.map { it.ref }, 2, true)
+        val queue = LocalQueueIndex(order.ids.map(inventory.songs::getValue), order.base)
+        assertTrue(queue.controls(tracks, playlist = true))
+        assertFalse(queue.controls(tracks.reversed(), playlist = true))
+        assertFalse(queue.controls(order.ids.map(inventory.songs::getValue), playlist = true))
+        assertFalse(LocalQueueIndex(listOf(first)).controls(tracks, playlist = true))
+        assertTrue(LocalQueueIndex(listOf(first)).controls(listOf(first), playlist = true))
+    }
+
     @Test fun activeRowsFollowThePlaybackOrderAcrossAlbumAndSongLists() {
-        val queue = LocalQueueIndex(listOf(second, other, first))
+        val queue = LocalQueueIndex(listOf(second, other, first), listOf(first.ref, second.ref, other.ref))
         assertTrue(queue.controls(listOf(first, second, other)))
         assertEquals(2, queue.position(first))
         assertEquals(0, queue.position(second))

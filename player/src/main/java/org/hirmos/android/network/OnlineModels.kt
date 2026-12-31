@@ -12,7 +12,7 @@ class AccessRecord(val server: String, val session: SessionInfo, val cookie: Str
 }
 data class RemoteTrack(val id: String, val title: String, val artist: String, val durationMs: Long,
     val album: String = "", val albumId: String? = null, val cover: ArtworkRef? = null,
-    val versionLabel: String? = null, val artistId: String? = null)
+    val versionLabel: String? = null, val artistId: String? = null, val favorite: Boolean = false)
 data class RemoteAlbum(val id: String, val name: String, val artist: String, val songCount: Int,
     val year: Int?, val tracks: List<RemoteTrack> = emptyList(), val cover: ArtworkRef? = null,
     val genres: List<String> = emptyList(), val artistId: String? = null) {
@@ -79,7 +79,8 @@ object OnlineJson {
     }
     fun track(json: JSONObject) = RemoteTrack(json.ref(), json.getString("title"), json.getString("artist"),
         json.getLong("durationMs").also { require(it in 0..86_400_000) }, json.optString("album"),
-        json.optionalRef("albumId"), json.artwork(), json.textOrNull("versionLabel"), json.optionalRef("artistId"))
+        json.optionalRef("albumId"), json.artwork(), json.textOrNull("versionLabel"), json.optionalRef("artistId"),
+        if (json.has("favorite")) json.get("favorite") as Boolean else false)
     fun search(json: JSONObject, artistTracks: Boolean = false): SearchPage {
         val artists = if (artistTracks) emptyList() else json.rows("artists", parse = ::artist)
         val albums = if (artistTracks) emptyList() else json.rows("albums", parse = ::album)
@@ -166,7 +167,9 @@ object OnlineJson {
 }
 
 class OnlineFailure(val kind: Kind, val retryAfterMs: Long = 0, val requestId: String? = null) : Exception(kind.name) {
-    enum class Kind { CREDENTIALS, SESSION, FORBIDDEN, ACCOUNT_CHANGED, RATE_LIMIT, UNAVAILABLE, NETWORK, TLS, RESPONSE, STORAGE }
+    enum class Kind { CREDENTIALS, SESSION, FORBIDDEN, ACCOUNT_CHANGED, RATE_LIMIT, UNAVAILABLE, NETWORK, TLS, RESPONSE, STORAGE, FAVORITES_LIMIT,
+        PLAYLIST_CHANGED, PLAYLIST_GONE, PLAYLIST_LIMIT, PLAYLIST_UNAVAILABLE, QUEUE_CHANGED, QUEUE_LIMIT, PLAYLIST_INVALID,
+        REAUTH, SESSION_GONE, INVALID_TOKEN, LISTENING_CHANGED, TOKEN_OWNER, INVALID_INPUT }
     val userMessage: String get() = when (kind) {
         Kind.CREDENTIALS -> "El correo o la contraseña no son válidos."
         Kind.SESSION -> "Tu acceso online terminó. Puedes renovarlo aquí."
@@ -178,5 +181,19 @@ class OnlineFailure(val kind: Kind, val retryAfterMs: Long = 0, val requestId: S
         Kind.TLS -> "No pudimos verificar la conexión segura con este servidor."
         Kind.RESPONSE -> "El servidor no devolvió una respuesta compatible con Hirmos."
         Kind.STORAGE -> "No pudimos guardar el acceso de forma segura en este dispositivo."
+        Kind.FAVORITES_LIMIT -> "Puedes descargar hasta 5.000 favoritos juntos. La copia del dispositivo no cambió."
+        Kind.PLAYLIST_CHANGED -> "La playlist cambió. Actualízala para revisar la última versión antes de editar."
+        Kind.PLAYLIST_GONE -> "Esta playlist ya no está disponible."
+        Kind.PLAYLIST_LIMIT -> "La playlist admite hasta 5.000 canciones. No se añadió ninguna."
+        Kind.PLAYLIST_UNAVAILABLE -> "Hay canciones que no se pudieron confirmar. La selección se conserva sin cambios."
+        Kind.QUEUE_CHANGED -> "La cola cambió. Revisa el nuevo orden antes de guardarla."
+        Kind.QUEUE_LIMIT -> "Para guardarla, la selección de la cola debe tener entre 1 y 5.000 canciones."
+        Kind.PLAYLIST_INVALID -> "Revisa el nombre, la descripción y las canciones elegidas."
+        Kind.REAUTH -> "Comprueba tu contraseña actual. Si la sesión cambió, vuelve a entrar."
+        Kind.SESSION_GONE -> "Esa sesión ya no está disponible. Actualiza la lista."
+        Kind.INVALID_TOKEN -> "ListenBrainz rechazó el token. Copia el User Token de tus ajustes."
+        Kind.LISTENING_CHANGED -> "Cambió la vinculación con ListenBrainz. Actualiza el estado antes de continuar."
+        Kind.TOKEN_OWNER -> "El token pertenece a otra cuenta de ListenBrainz. La cola de envíos se conserva."
+        Kind.INVALID_INPUT -> "Revisa los datos ingresados."
     }
 }

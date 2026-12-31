@@ -1,5 +1,8 @@
 package org.hirmos.android.ui
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
@@ -11,6 +14,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -36,7 +42,8 @@ internal fun LyricsPanel(track: String?, positionMs: Long, repository: OnlineRep
         PanelNotice("Elige una canción para ver su letra.")
         return
     }
-    key(track) {
+    val timing = repository.timing
+    key(track, timing) {
         var lyrics by remember { mutableStateOf<Lyrics?>(null) }
         var error by remember { mutableStateOf<String?>(null) }
         var retry by remember { mutableIntStateOf(0) }
@@ -45,7 +52,7 @@ internal fun LyricsPanel(track: String?, positionMs: Long, repository: OnlineRep
             error = null
             enabled = false
             try {
-                val result = repository.lyrics(track)
+                val result = timing.load(track)
                 if (result.temporary) error = "No pudimos consultar la letra." else lyrics = result
             } catch (failure: OnlineFailure) {
                 error = failure.userMessage
@@ -58,7 +65,85 @@ internal fun LyricsPanel(track: String?, positionMs: Long, repository: OnlineRep
             error != null -> PanelNotice(error.orEmpty(), enabled) { retry++ }
             doc == null -> PanelNotice("Cargando letra…")
             doc.lines.isEmpty() -> PanelNotice("No hay letra para esta canción.")
+            doc.synced -> OnlineLyrics(track, doc, timing, positionMs, seek)
             else -> LyricLines(doc, positionMs, seek)
+        }
+    }
+}
+
+@Composable
+private fun OnlineLyrics(track: String, doc: Lyrics, timing: LyricAdjustments, positionMs: Long, seek: ((Long) -> Unit)?) {
+    val adjustments by timing.state.collectAsStateWithLifecycle()
+    val edit = adjustments[track]
+    val shift = edit?.desired ?: doc.adjustmentMs
+    val preview = remember(doc, shift) { doc.withAdjustment(shift) }
+    val left = retryCountdown(edit?.retryAt ?: 0)
+    val notice = when (edit?.phase) {
+        SavePhase.SAVING -> "Guardando…"
+        SavePhase.SAVED -> "Guardado"
+        SavePhase.CHECKING -> "Comprobando el ajuste de la cuenta…"
+        SavePhase.FAILED -> "No se guardó. Comprueba la conexión."
+        SavePhase.CHANGED -> "El ajuste cambió en otro equipo."
+        null -> null
+    }
+    LyricsWithTiming(preview, positionMs, seek, "Tu cuenta", notice,
+        retry = if (edit?.phase in setOf(SavePhase.FAILED, SavePhase.CHANGED)) ({
+            TextButton(onClick = { timing.retry(track) }, enabled = left == 0L) {
+                Text(when {
+                    left > 0 -> "Reintentar en $left s"
+                    edit?.phase == SavePhase.CHANGED -> "Guardar mi ajuste"
+                    else -> "Comprobar y reintentar"
+                })
+            }
+        }) else null,
+        enabled = edit?.phase != SavePhase.CHECKING) { timing.step(track, doc, it) }
+}
+
+@Composable
+internal fun LyricsWithTiming(doc: Lyrics, positionMs: Long, seek: ((Long) -> Unit)?, scope: String,
+    notice: String?, retry: (@Composable () -> Unit)? = null, enabled: Boolean, offline: Boolean = false, step: (Long) -> Unit) {
+    if (!doc.synced) {
+        LyricLines(doc, positionMs, seek)
+        return
+    }
+    val compact = compactHeight()
+    var open by remember(compact) { mutableStateOf(!compact && offline) }
+    val value = doc.adjustmentMs
+    val display = String.format(java.util.Locale.forLanguageTag("es"), "%+.1f s", value / 1000.0)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val ceiling = (maxHeight * .6f).coerceAtLeast(48.dp)
+        Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxWidth().heightIn(max = ceiling).verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                TextButton(onClick = { open = !open }) {
+                    Text(if (open) "Sincronía · $scope" else if (value == 0L) "Ajustar sincronía" else "Sincronía · $display")
+                    Icon(if (open) DownIcon else ExpandIcon, if (open) "Cerrar ajuste" else "Mostrar ajuste")
+                }
+                if (open) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceEvenly) {
+                        IconButton(enabled = enabled && value > -30_000, onClick = { step(-100L) },
+                            modifier = Modifier.semantics { contentDescription = "Retrasar 0,1 s" }) {
+                            Text("−", fontSize = 22.sp)
+                        }
+                        TextButton(enabled = enabled && value != 0L, onClick = { step(0L) },
+                            modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = "Restablecer · $display" }) {
+                            Text(display, color = Amber, textAlign = TextAlign.Center)
+                        }
+                        IconButton(enabled = enabled && value < 30_000, onClick = { step(100L) },
+                            modifier = Modifier.semantics { contentDescription = "Adelantar 0,1 s" }) {
+                            Text("+", fontSize = 22.sp)
+                        }
+                    }
+                    Text("Cada toque ajusta 0,1 s. Toca el valor para restablecer.", color = Muted, fontSize = 13.sp,
+                        lineHeight = 18.sp, textAlign = TextAlign.Center)
+                }
+                if (notice != null && (open || retry != null))
+                    Text(notice, fontSize = 13.sp, lineHeight = 18.sp, color = if (retry != null) Amber else Muted)
+                retry?.invoke()
+            }
+            HorizontalDivider(color = Line)
+            Box(Modifier.weight(1f)) { LyricLines(doc, positionMs, seek) }
         }
     }
 }

@@ -13,6 +13,11 @@ class ServerAddressTest {
         assertEquals("http://10.0.2.2:3313", ServerAddress.parse("http://10.0.2.2:3313", true).origin)
         assertTrue(runCatching { ServerAddress.parse("http://192.0.2.1", true) }.isFailure)
     }
+    @Test fun recoveryDoesNotExposeCredentialsOrAcceptUserSuppliedPaths() {
+        val site = ServerAddress.parse(" https://music.example.test:4190/ ")
+        assertEquals("https://music.example.test:4190/recuperar", site.recoveryPage)
+        assertTrue(runCatching { ServerAddress.parse("https://music.example.test/password?next=bad").recoveryPage }.isFailure)
+    }
     @Test fun metadataCannotReplaceTheOrigin() {
         val url = ServerAddress.parse("https://music.example.com").path("api", "library", "albums", "//evil.example/?cookie=x")
         assertEquals("music.example.com", url.host)

@@ -87,9 +87,9 @@ class OnlineAccessTest {
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context
         val fixture = JSONObject(context.assets.open("online-contract.json").bufferedReader().use { it.readText() })
         MockWebServer().use { server ->
-            server.start()
+            server.startLoopback()
             val http = HirmosHttp(true)
-            val origin = server.url("/").toString().replace("localhost", "127.0.0.1")
+            val origin = server.loopbackUrl
             val access = AccessRecord(origin.trimEnd('/'), info(), "hirmos_session=" + "x".repeat(43) + "; Path=/; HttpOnly; Max-Age=86400")
             val response = JSONObject().put("tracks", fixture.getJSONObject("album").getJSONArray("tracks"))
                 .put("failures", JSONArray().put(JSONObject().put("reference", "gone").put("code", "not_found"))
@@ -109,7 +109,18 @@ class OnlineAccessTest {
             server.enqueue(reply(200, fixture.getJSONObject("lyrics").toString()).build())
             assertTrue(http.lyrics(access, "track-reference").synced)
             assertEquals("/api/music/tracks/track-reference/lyrics", server.takeRequest(2, TimeUnit.SECONDS)!!.url.encodedPath)
-            assertEquals(2, server.requestCount)
+            server.enqueue(reply(200, """{"adjustmentMs":-200}""").build())
+            http.adjustLyrics(access, "track-reference", -200)
+            val change = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("PUT", change.method)
+            assertEquals("/api/music/tracks/track-reference/lyrics-adjustment", change.url.encodedPath)
+            assertNotNull(change.headers["Cookie"])
+            assertEquals(-200, JSONObject(requireNotNull(change.body).utf8()).getInt("adjustmentMs"))
+            assertTrue(runCatching { http.adjustLyrics(access, "track-reference", 30_001) }.isFailure)
+            assertTrue(runCatching { http.adjustLyrics(access, "../two", 0) }.isFailure)
+            server.enqueue(reply(200, """{"adjustmentMs":500}""").build())
+            assertTrue(runCatching { http.adjustLyrics(access, "track-reference", 0) }.isFailure)
+            assertEquals(4, server.requestCount)
         }
     }
     private val account = Account("11111111-1111-4111-8111-111111111111", "listener@example.test", "Prueba", "user")
@@ -123,8 +134,8 @@ class OnlineAccessTest {
         // This must run on Android, including the cold initialization of ServerProbe.
         val probe = ServerProbe(true)
         MockWebServer().use { server ->
-            server.start()
-            val origin = server.url("/").toString().replace("localhost", "127.0.0.1")
+            server.startLoopback()
+            val origin = server.loopbackUrl
             server.enqueue(reply(200, """{"status":"ok"}""").build())
             server.enqueue(reply(200, """{"status":"o k"}""").build())
             assertEquals(Health.LIVE, probe.check(origin).health)
@@ -136,9 +147,9 @@ class OnlineAccessTest {
 
     @Test fun loginCookieRenewalAndLogoutUseTheExistingContract() = runBlocking {
         MockWebServer().use { server ->
-            server.start()
+            server.startLoopback()
             val http = HirmosHttp(true)
-            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val origin = ServerAddress.parse(server.loopbackUrl, true)
             val cookie = "hirmos_session=" + "a".repeat(43) + "; Path=/; HttpOnly; Max-Age=86400; SameSite=Strict"
             server.enqueue(reply(200, json()).addHeader("Set-Cookie", cookie).build())
             val access = http.login(origin, account.email, "test-only-password", null)
@@ -162,8 +173,8 @@ class OnlineAccessTest {
     }
     @Test fun offlineLaunchKeepsTheProfileAndAlbumAndArtistLinksMakeZeroRequests() = runBlocking {
         MockWebServer().use { server ->
-            server.start()
-            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            server.startLoopback()
+            val origin = ServerAddress.parse(server.loopbackUrl, true)
             val access = AccessRecord(origin.origin, info(), "hirmos_session=${"b".repeat(43)}; Path=/; HttpOnly; Max-Age=86400")
             val available = java.util.concurrent.atomic.AtomicBoolean(false)
             val store = MemoryStore(access)
@@ -244,9 +255,9 @@ class OnlineAccessTest {
 
     @Test fun safeRetryAndAuthFailureClassification() = runBlocking {
         MockWebServer().use { server ->
-            server.start()
+            server.startLoopback()
             val http = HirmosHttp(true)
-            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val origin = ServerAddress.parse(server.loopbackUrl, true)
             val access = AccessRecord(origin.origin, info(), "hirmos_session=${"b".repeat(43)}; Path=/; HttpOnly; Max-Age=86400")
             server.enqueue(reply(503).build()); server.enqueue(reply(200, json()).build())
             assertEquals(account, http.session(access).account)
@@ -282,9 +293,9 @@ class OnlineAccessTest {
                     return response.build()
                 }
             }
-            server.start()
+            server.startLoopback()
             val http = HirmosHttp(true)
-            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val origin = ServerAddress.parse(server.loopbackUrl, true)
             val access = AccessRecord(origin.origin, info(), "hirmos_session=${"b".repeat(43)}; Path=/; HttpOnly; Max-Age=86400")
             List(2) { async { http.session(access) } }.awaitAll().forEach { assertEquals(account, it.account) }
             assertEquals(account, http.session(access).account)
@@ -295,11 +306,11 @@ class OnlineAccessTest {
     }
     @Test fun redirectCannotLeakSessionAndCancellationDoesNotRetry() = runBlocking {
         MockWebServer().use { server -> MockWebServer().use { other ->
-            server.start(); other.start()
+            server.startLoopback(); other.startLoopback()
             val http = HirmosHttp(true)
-            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val origin = ServerAddress.parse(server.loopbackUrl, true)
             val access = AccessRecord(origin.origin, info(), "hirmos_session=${"c".repeat(43)}; Path=/; HttpOnly; Max-Age=86400")
-            server.enqueue(reply(302).addHeader("Location", other.url("/")).build())
+            server.enqueue(reply(302).addHeader("Location", other.loopbackUrl).build())
             assertEquals(OnlineFailure.Kind.RESPONSE, failure { http.session(access) }.kind)
             assertEquals(0, other.requestCount)
             server.takeRequest()
@@ -312,9 +323,9 @@ class OnlineAccessTest {
     }
     @Test fun searchEscapesQueryAndKeepsTheAlbumReference() = runBlocking {
         MockWebServer().use { server ->
-            server.start()
+            server.startLoopback()
             val http = HirmosHttp(true)
-            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val origin = ServerAddress.parse(server.loopbackUrl, true)
             val access = AccessRecord(origin.origin, info(), "hirmos_session=${"b".repeat(43)}; Path=/; HttpOnly; Max-Age=86400")
             val term = "Señal & +? /テスト"
             val result = JSONObject().put("artists", JSONArray()).put("albums", JSONArray())
@@ -353,9 +364,9 @@ class OnlineAccessTest {
     }
     @Test fun picturesCheckAccountMimeAndConditionalGet() = runBlocking {
         MockWebServer().use { server ->
-            server.start()
+            server.startLoopback()
             val http = HirmosHttp(true)
-            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            val origin = ServerAddress.parse(server.loopbackUrl, true)
             val access = AccessRecord(origin.origin, info(), "hirmos_session=" + "x".repeat(43) + "; Path=/; HttpOnly; Max-Age=86400")
             val key = ArtworkKey(ArtworkRef.parse("/api/music/covers/abc")!!, 128)
             val portrait = ArtworkKey(ArtworkRef.parse("/api/library/artists/abc/image")!!, 320)
@@ -691,8 +702,8 @@ class OnlineAccessTest {
     }
     @Test fun rejectsUnsafeCookie() = runBlocking {
         MockWebServer().use { server ->
-            server.start()
-            val origin = ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true)
+            server.startLoopback()
+            val origin = ServerAddress.parse(server.loopbackUrl, true)
             server.enqueue(reply(200, json()).addHeader("Set-Cookie", "hirmos_session=${"a".repeat(43)}; Path=/").build())
             assertEquals(OnlineFailure.Kind.RESPONSE, failure { HirmosHttp(true).login(origin, account.email, "test", null) }.kind)
         }
@@ -1004,6 +1015,11 @@ class OnlineAccessTest {
         override fun write(record: AccessRecord?) { if (failWrite) throw java.io.IOException("test"); value = record }
     }
     private inner class FakeGateway : OnlineGateway {
+        override suspend fun sessions(access: AccessRecord, offset: Int) = error("unexpected request")
+        override suspend fun closeSessions(access: AccessRecord, target: CloseSessions) = error("unexpected request")
+        override suspend fun password(access: AccessRecord, current: String, replacement: String) = error("unexpected request")
+        override suspend fun listenBrainz(access: AccessRecord) = error("unexpected request")
+        override suspend fun editListening(access: AccessRecord, command: ListeningChange) = error("unexpected request")
         var sessionCalls = 0
         val artistRequests = mutableListOf<Pair<String?, Boolean>>()
         var songsFor: String? = null
@@ -1026,7 +1042,16 @@ class OnlineAccessTest {
             return info()
         }
         override suspend fun logout(access: AccessRecord) {}
+        override suspend fun favorites(access: AccessRecord, cursor: String?): SongPage = error("Unexpected favorites request")
+        override suspend fun playlists(access: AccessRecord): List<PlaylistSummary> = error("Unexpected playlists request")
+        override suspend fun playlist(access: AccessRecord, id: String, revision: Int?, offset: Int, query: String): PlaylistPage =
+            error("Unexpected playlist request")
+        override suspend fun editPlaylist(access: AccessRecord, command: PlaylistCommand): PlaylistReceipt =
+            error("Unexpected playlist change")
+        override suspend fun setFavorite(access: AccessRecord, id: String, favorite: Boolean) = error("Unexpected favorite change")
+        override suspend fun favoriteReferences(access: AccessRecord): List<String> = error("Unexpected snapshot")
         override suspend fun lyrics(access: AccessRecord, track: String) = Lyrics(emptyList(), false, 0, false)
+        override suspend fun adjustLyrics(access: AccessRecord, track: String, ms: Long) = error("Unexpected adjustment")
         override suspend fun lookup(access: AccessRecord, ids: List<String>) = TrackLookup(emptyMap(), emptySet())
         override suspend fun artwork(access: AccessRecord, key: ArtworkKey, tag: String?) = ArtworkReply.Absent
         override suspend fun stats(access: AccessRecord): LibraryStats? = null

@@ -79,6 +79,18 @@ class OnlineServiceIntegrationTest {
             val phone = controller
             checkMediaCard(phone, album.tracks[0])
 
+            fun engineVolume(value: Int) = Bundle().apply {
+                putString("profile", access.ownerKey())
+                putInt("percent", value)
+                putBundle("output", requireNotNull(app.onlinePlayback.state.value.tap(access.ownerKey())).target.toBundle())
+            }
+            val delayedVolume = engineVolume(66)
+            for (percent in listOf(36, 0, 36)) {
+                command(phone, PlaybackService.SET_VOLUME, engineVolume(percent))
+                await("Volume applied to local engine only") {
+                    app.volume.level.value.percent == percent && kotlin.math.abs(phone.volume - percent / 100f) < .005f
+                }
+            }
             val initialQueue = requireNotNull(app.onlinePlayback.state.value.snapshot)
             val choice = QueueChoice(initialQueue, initialQueue.queue[2].id)
             command(controller, PlaybackService.SELECT_QUEUE_ITEM, choice.toBundle())
@@ -138,6 +150,10 @@ class OnlineServiceIntegrationTest {
             val refreshed = requireNotNull(remote.deliver(PlaybackCommand.create("claim", requireNotNull(onMain { reduced.value }))))
             assertEquals("accepted", refreshed.getString("status"))
             await("Transfer stopped Android audio") { !app.onlinePlayback.state.value.ownsAudio && !app.onlinePlayback.state.value.playing }
+            val lateVolume = onMain { phone.sendCustomCommand(
+                SessionCommand(PlaybackService.SET_VOLUME, Bundle.EMPTY), delayedVolume) }
+            assertTrue(lateVolume.get(10, TimeUnit.SECONDS).resultCode < 0)
+            assertEquals(36, app.volume.level.value.percent)
             await("Remote owner cleared the local media card") {
                 phone.currentMediaItem == null && phone.mediaMetadata.artworkData == null && phone.mediaMetadata.title == null
             }
@@ -167,6 +183,33 @@ class OnlineServiceIntegrationTest {
             controlRenderer("play", 1, "playing")
             controlRenderer("next", 2, "playing")
             controlRenderer("previous", 1, "playing")
+            // Structural edits go through MediaSession and the real server, without moving audio here.
+            suspend fun edit(base: PlaybackSnapshot, operation: QueueOperation) {
+                val ticket = onMain { requireNotNull(app.onlinePlayback.edits.offer(
+                    access.ownerKey(), QueueEdit(base.queueBasis, operation))) }
+                command(remoteController, PlaybackService.EDIT_QUEUE, Bundle().apply { putString("ticket", ticket) })
+            }
+            val original = requireNotNull(app.onlinePlayback.state.value.snapshot)
+            val last = original.queue.last()
+            fun onRemote(queue: List<QueueEntry>): Boolean {
+                val live = app.onlinePlayback.state.value
+                val result = live.snapshot ?: return false
+                return !live.busy && !live.ownsAudio && !live.playing && result == reduced.value &&
+                    result.owner == otherId && result.anchor == original.anchor && result.position == original.position &&
+                    result.status == original.status && result.queue == queue && phone.currentMediaItem == null
+            }
+            edit(original, QueueOperation.Remove(listOf(last.id)))
+            await("Both devices remove only the last occurrence and keep the renderer") {
+                onRemote(original.queue.dropLast(1)) && reduced.value?.undo != null
+            }
+            val pruned = requireNotNull(app.onlinePlayback.state.value.snapshot)
+            edit(pruned, QueueOperation.Undo(requireNotNull(pruned.undo).id))
+            await("Both devices restore the original queue and keep playing remotely") {
+                onRemote(original.queue) && reduced.value?.undo == null &&
+                    reduced.value?.manuallyEdited == original.manuallyEdited
+            }
+            val restored = requireNotNull(app.onlinePlayback.state.value.snapshot)
+            assertTrue(restored.queueRevision > pruned.queueRevision && pruned.queueRevision > original.queueRevision)
             val originalProfile = Bundle().apply { putString("owner", access.ownerKey()) }
             command(controller, PlaybackService.OPEN_DOWNLOADS, originalProfile)
             await("Offline selection leaves a distant renderer in charge") {
@@ -181,7 +224,7 @@ class OnlineServiceIntegrationTest {
                 val live = app.onlinePlayback.state.value
                 app.offline.state.value.phase == LocalPhase.STANDARD && live.connected && !live.ownsAudio &&
                     !live.playing && !live.busy && live.snapshot?.owner == otherId &&
-                    live.snapshot.queueRevision == renderer.queueRevision && live.snapshot.anchor.epoch == renderer.anchor.epoch
+                    live.snapshot.queueRevision == restored.queueRevision && live.snapshot.anchor.epoch == renderer.anchor.epoch
             }
             command(controller, PlaybackService.ONLINE_CLAIM, tapped())
             await("Explicit return to Android") { app.onlinePlayback.state.value.ownsAudio && app.onlinePlayback.state.value.playing && !app.onlinePlayback.state.value.busy }

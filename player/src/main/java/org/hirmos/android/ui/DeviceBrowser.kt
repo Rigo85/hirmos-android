@@ -13,12 +13,13 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.hirmos.android.network.*
+import org.hirmos.android.downloads.SavePlan
 
 @Composable
 internal fun DeviceBar(state: OnlineState, device: DownloadActions, remaining: Long, savedHere: Boolean,
     pendingHere: Boolean, pin: (Boolean) -> Unit, browse: () -> Unit, online: () -> Unit) {
     val detail = state.detail
-    val library = detail == null && state.destination == Destination.LIBRARY
+    val library = detail == null && state.destination in setOf(Destination.LIBRARY, Destination.FAVORITES, Destination.PLAYLISTS)
     val temporary = state.failure == OnlineFailure.Kind.NETWORK || state.failure == OnlineFailure.Kind.UNAVAILABLE
     val slow = state.reading && !device.browsingLocal
     if (device.network && !library && !device.browsingLocal && !temporary && !slow && remaining == 0L) return
@@ -32,9 +33,9 @@ internal fun DeviceBar(state: OnlineState, device: DownloadActions, remaining: L
         }
     }
     val count = device.state.inventory?.takeIf { it.owner == device.owner }?.ready
-    Row(Modifier.fillMaxWidth().background(SurfaceRaised).padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
+    FlowRow(Modifier.fillMaxWidth().background(SurfaceRaised).padding(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.padding(end = 8.dp, top = 4.dp, bottom = 4.dp)) {
             when {
                 !device.network -> {
                     val notice = when {
@@ -86,6 +87,8 @@ internal fun DeviceBrowser(state: OnlineState, actions: CatalogActions, device: 
     val library = remember(inventory) { inventory?.let(::DeviceLibrary) }
     val home = state.destination == Destination.HOME
     val search = state.destination == Destination.SEARCH
+    val favorites = state.destination == Destination.FAVORITES
+    var expandedPlaylist by rememberSaveable(device.owner) { mutableStateOf<String?>(null) }
     val term = if (search) state.searchTerm else ""
     var withAlbums by rememberSaveable { mutableStateOf(false) }
     val albums = remember(library, term) { library?.rows(DownloadView.ALBUMS, term).orEmpty() }
@@ -99,7 +102,53 @@ internal fun DeviceBrowser(state: OnlineState, actions: CatalogActions, device: 
     Box(modifier, contentAlignment = Alignment.TopCenter) {
         LazyColumn(Modifier.widthIn(max = 760.dp).fillMaxSize(), state = list,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
-            if (home) {
+            if (state.destination == Destination.PLAYLISTS) {
+                item { CatalogTitle("EN ESTE DISPOSITIVO", "Playlists") }
+                val copies = library?.rows(DownloadView.PLAYLISTS, "").orEmpty().filter { SavePlan.personal(it.id) }
+                if (copies.isEmpty()) item {
+                    if (device.state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else Text("Descarga una playlist cuando tengas conexión para escucharla aquí.", color = Muted)
+                }
+                if (inventory != null) {
+                    item { RemoteWarning(device) }
+                    for (row in copies) {
+                        val copy = row.playable(DownloadView.PLAYLISTS, device.owner) ?: continue
+                        val expanded = expandedPlaylist == row.id
+                        val play: (Int) -> Unit = { device.playOffline(inventory, copy.tracks, it, copy.group) }
+                        item(key = row.id) {
+                            DownloadRow(row, DownloadView.PLAYLISTS, device,
+                                { expandedPlaylist = if (expanded) null else row.id }, expanded, play, remove = {})
+                        }
+                        if (expanded) itemsIndexed(copy.tracks, key = { _, track -> row.id + ":" + track.ref }) { i, track ->
+                            LocalSong(track, false, false, device.playLabel) { play(i) }
+                        }
+                    }
+                }
+                return@LazyColumn
+            } else if (favorites) {
+                item { CatalogTitle("EN ESTE DISPOSITIVO", "Favoritos") }
+                val row = library?.rows(DownloadView.PLAYLISTS, "")?.firstOrNull { it.id == SavePlan.FAVORITES }
+                val copy = row?.playable(DownloadView.PLAYLISTS, device.owner)
+                if (inventory == null || copy == null) item {
+                    if (device.state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else Text("No hay una copia de Favoritos disponible. Descárgala cuando tengas conexión.", color = Muted)
+                } else {
+                    item {
+                        Text(row.subtitle, color = Muted, fontSize = 14.sp)
+                        RemoteWarning(device)
+                        TextButton(onClick = { device.playOffline(inventory, copy.tracks, 0, copy.group) }) {
+                            Icon(PlayIcon, null)
+                            Text(device.playLabel)
+                        }
+                    }
+                    itemsIndexed(copy.tracks, key = { _, song -> song.ref }) { index, song ->
+                        LocalSong(song, false, false, device.playLabel) {
+                            device.playOffline(inventory, copy.tracks, index, copy.group)
+                        }
+                    }
+                }
+                return@LazyColumn
+            } else if (home) {
                 actions.playback.current?.let { item { NowCard(it, actions) } }
                 item {
                     SectionTitle("Música guardada", "EN ESTE DISPOSITIVO")

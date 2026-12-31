@@ -10,7 +10,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -23,9 +28,13 @@ internal fun albumCount(count: Int) = if (count == 1) "1 álbum" else "$count á
 
 internal data class CatalogPlayback(val track: String?, val playing: Boolean, val canPlay: Boolean,
     val current: RemoteTrack?, val transfer: String?, val showToggle: Boolean, val canToggle: Boolean,
-    val lastPosition: Long? = null)
+    val lastPosition: Long? = null, val playlistItem: String? = null, val queue: QueueToSave? = null,
+    val stopped: Boolean = false)
 internal class CatalogControls(val play: (RemoteTrack) -> Unit, val album: (String, Boolean) -> Unit,
-    val list: (SongChoice) -> Unit, val single: (String) -> Unit, val toggle: (Boolean) -> Unit, val claim: () -> Unit)
+    val favorites: (String?, Boolean) -> Unit,
+    val playlist: (PlaylistSelection) -> Unit,
+    val list: (SongChoice) -> Unit, val single: (String) -> Unit, val toggle: (Boolean) -> Unit, val claim: () -> Unit,
+    val openPlayer: () -> Unit)
 internal class CatalogActions(val repository: OnlineRepository, val enabled: Boolean,
     val playback: CatalogPlayback, val controls: CatalogControls, val navigation: MusicNavigation)
 
@@ -74,6 +83,45 @@ internal fun MoreButton(label: String, enabled: Boolean, click: () -> Unit) {
     }
 }
 
+internal enum class SongIntent(val description: String) {
+    PAUSE("Pausar"), RESUME("Reanudar"), INSPECT("Abrir reproductor"), PREVIEW("Ver descarga de"), SELECT("Reproducir")
+}
+
+/** Exact library references only. A collection header can still start a new context explicitly. */
+internal fun CatalogPlayback.intent(ref: String, preview: Boolean): SongIntent = when {
+    !stopped && track == ref && playing && canToggle -> SongIntent.PAUSE
+    preview -> SongIntent.PREVIEW
+    stopped || track != ref -> SongIntent.SELECT
+    canToggle -> SongIntent.RESUME
+    else -> SongIntent.INSPECT
+}
+
+private val SongIntent.symbol get() = when (this) {
+    SongIntent.PAUSE -> PauseIcon
+    SongIntent.PREVIEW -> SavedIcon
+    SongIntent.INSPECT -> ExpandIcon
+    else -> PlayIcon
+}
+
+internal class SongAction(val intent: SongIntent, val enabled: Boolean, val run: () -> Unit) {
+    val icon get() = intent.symbol
+    val label get() = intent.description
+}
+
+@Composable
+internal fun CatalogActions.songAction(track: RemoteTrack, album: String? = track.albumId,
+    selectable: Boolean = true, select: () -> Unit): SongAction {
+    val device = LocalDownloads.current
+    val preview = album != null && device != null && (device.browsingLocal || !device.network)
+    val intent = playback.intent(track.id, preview)
+    return when (intent) {
+        SongIntent.PAUSE, SongIntent.RESUME -> SongAction(intent, true) { controls.toggle(intent == SongIntent.PAUSE) }
+        SongIntent.INSPECT -> SongAction(intent, true, controls.openPlayer)
+        SongIntent.PREVIEW -> SongAction(intent, navigation.enabled) { navigation.album(requireNotNull(album), track.id) }
+        SongIntent.SELECT -> SongAction(intent, selectable && playback.canPlay, select)
+    }
+}
+
 internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: CatalogActions, section: String,
     albumId: String? = null, focus: String? = null, source: Pair<Long, SongSection>? = null,
     limit: Int = tracks.size, metrics: List<ListeningTotals>? = null) {
@@ -81,82 +129,105 @@ internal fun LazyListScope.trackList(tracks: List<RemoteTrack>, actions: Catalog
     itemsIndexed(visible, key = { i, track -> "$section:$i:${track.id}" }, contentType = { _, _ -> "track" }) { index, track ->
         val current = actions.playback.track == track.id
         val focused = track.id == focus
-        val playing = current && actions.playback.playing
         val album = albumId ?: track.albumId
-        val device = LocalDownloads.current
         val onAlbum = albumId != null
         val numbered = source?.second == SongSection.POPULAR || source?.second == SongSection.RECENT || metrics != null
-        val toggle = onAlbum && current && (actions.playback.showToggle || actions.playback.transfer != null)
-        val pause = toggle && playing && actions.playback.canToggle
-        val preview = !pause && album != null && device != null && (device.browsingLocal || !device.network)
-        val enabled = if (preview) actions.navigation.enabled else if (toggle) actions.playback.canToggle else actions.playback.canPlay
-        val label = when {
-            preview -> "Ver descarga de"
-            pause -> "Pausar"
-            section == "results" && album != null -> "Reproducir desde"
-            else -> "Reproducir"
-        }
-        val play = {
+        val action = actions.songAction(track, album) {
             when {
-                preview -> actions.navigation.album(album, track.id)
-                toggle -> actions.controls.toggle(playing)
                 onAlbum -> actions.controls.play(track.copy(albumId = albumId))
+                section == "favorites" -> actions.controls.favorites(track.id, false)
                 source != null -> actions.controls.list(SongChoice(source.first, source.second, index, track.id, tracks.size))
                 section == "results" -> actions.controls.play(track)
                 else -> actions.controls.single(track.id)
             }
         }
-        val wideText = LocalDensity.current.fontScale >= 1.3f
-        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-            .background(if (focused) MaterialTheme.colorScheme.primaryContainer else Background, RoundedCornerShape(8.dp)),
-            verticalAlignment = Alignment.CenterVertically) {
-            if (onAlbum || numbered) Text((index + 1).toString(), modifier = Modifier.widthIn(min = 18.dp).padding(end = if (numbered) 8.dp else 0.dp),
-                fontSize = 12.sp, textAlign = TextAlign.End, color = if (current) Amber else Muted)
-            if (!onAlbum && !wideText) CatalogArtwork(track.cover, track.title, Modifier.size(44.dp), pixels = 128)
-            IconButton(onClick = play, enabled = enabled) {
-                Icon(if (pause) PauseIcon else PlayIcon, "$label ${track.title}", tint = if (current) Amber else Muted)
-            }
-            val link = when {
-                onAlbum || album == null -> Modifier.clickable(enabled = enabled, onClick = play)
-                else -> Modifier.clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir en el álbum") {
-                    actions.navigation.album(album, track.id)
+        val play = action.run
+        val enabled = action.enabled
+        val label = if (action.intent == SongIntent.SELECT && section == "results" && album != null)
+            "Reproducir desde" else action.label
+        val link = Modifier.clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = play)
+        SongRow(track.title, time(track.durationMs), current || focused, titleAction = link,
+            modifier = Modifier.background(if (focused) MaterialTheme.colorScheme.primaryContainer else Background,
+                RoundedCornerShape(8.dp)),
+            position = if (onAlbum || numbered) index + 1 else null, total = tracks.size, ranked = numbered,
+            leading = {
+                if (!onAlbum) TrackPlayCover(track, label, enabled, current, play, action.icon)
+                else IconButton(onClick = play, enabled = enabled) {
+                    Icon(action.icon, "$label ${track.title}", tint = if (current) Amber else Muted)
                 }
-            }
-            Column(Modifier.weight(1f).heightIn(min = 52.dp).padding(end = 6.dp, top = 5.dp, bottom = 5.dp),
-                verticalArrangement = Arrangement.Center) {
-                Text(track.title, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth().then(link).heightIn(min = 24.dp).wrapContentHeight(),
-                    fontSize = 15.sp, lineHeight = 20.sp, color = if (current || focused) Amber else TextColor)
-                TrackLinks(track, showAlbum = !onAlbum)
-                if (wideText) Text(time(track.durationMs), color = Muted, fontSize = 12.sp)
+            },
+            credits = { TrackLinks(track, showAlbum = !onAlbum) },
+            trailing = { SongOptions(track, inFavorites = section == "favorites") },
+            details = {
                 metrics?.getOrNull(index)?.let { Text(it.summary(), color = Amber, fontSize = 12.sp, lineHeight = 17.sp) }
-                track.versionLabel?.let { Text(it, color = Amber, fontSize = 12.sp) }
-            }
-            if (!wideText) Text(time(track.durationMs), color = Muted, fontSize = 12.sp)
-            TrackDownload(track)
+                track.versionLabel?.let { Text(it, color = Amber, fontSize = 12.sp, lineHeight = 17.sp) }
+            })
+        SongDivider(CatalogItemSpacing)
+    }
+}
+
+@Composable
+internal fun TrackNumber(position: Int, total: Int, ranked: Boolean, current: Boolean) {
+    // Size the column for the entire list, even while only the first few rows are shown.
+    val style = LocalTextStyle.current.copy(fontSize = 12.sp, fontFeatureSettings = "tnum")
+    val digits = total.toString().length
+    val measurer = rememberTextMeasurer(cacheSize = 1)
+    val numberWidth = measurer.measure("0".repeat(digits), style, softWrap = false).size.width
+    val gap = if (ranked) 4.dp else 0.dp
+    val column = maxOf(18.dp, with(LocalDensity.current) { numberWidth.toDp() } + gap)
+    Text(position.toString(), modifier = Modifier.widthIn(min = column).padding(end = gap),
+        style = style, color = if (current) Amber else Muted, textAlign = TextAlign.End,
+        maxLines = 1, softWrap = false)
+}
+
+@Composable
+internal fun TrackPlayCover(track: RemoteTrack, label: String, enabled: Boolean, current: Boolean, play: () -> Unit,
+    symbol: androidx.compose.ui.graphics.vector.ImageVector = PlayIcon) {
+    Box(Modifier.size(48.dp).clickable(enabled = enabled, role = Role.Button, onClick = play),
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+            CatalogArtwork(track.cover, track.title, Modifier.fillMaxSize(), pixels = 128, showInitials = false)
+            Icon(symbol, "$label ${track.title}",
+                tint = when { !enabled -> Muted; current -> Amber; else -> Color.White },
+                modifier = Modifier.background(Color.Black.copy(alpha = .66f), RoundedCornerShape(50)))
         }
-        HorizontalDivider(color = Line)
     }
 }
 
 internal fun LazyListScope.albumGrid(albums: List<RemoteAlbum>, actions: CatalogActions, columns: Int,
     prefix: String = "albums", showFacts: Boolean = true) {
-    grid(albums, columns, prefix) { album ->
-        val open = Modifier.clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir álbum") {
-            actions.navigation.album(album.id)
+    items((albums.size + columns - 1) / columns, key = { "$prefix:$it" }, contentType = { prefix }) { row ->
+        val start = row * columns
+        val cards = albums.subList(start, minOf(start + columns, albums.size))
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val style = LocalTextStyle.current.copy(fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.Bold)
+            val measurer = rememberTextMeasurer()
+            val gap = with(LocalDensity.current) { 14.dp.roundToPx() }
+            val cell = Constraints(maxWidth = ((constraints.maxWidth - gap * (columns - 1)) / columns).coerceAtLeast(1))
+            val lines = if (cards.any { measurer.measure(it.name, style, constraints = cell, maxLines = 2).lineCount > 1 }) 2 else 1
+            GridRow(cards, columns) { album -> AlbumCard(album, actions, style, lines, showFacts) }
         }
-        Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-            Column(Modifier.fillMaxWidth().then(open)) {
-                CatalogArtwork(album.cover, album.name, Modifier.fillMaxWidth().aspectRatio(1f))
-                Text(album.name, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.Bold, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 9.dp))
-            }
-            Text(album.artist, color = Muted, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.musicLink(MusicEntity.ARTIST, album.artistId).heightIn(min = 28.dp).wrapContentHeight())
-            if (showFacts) Text(listOfNotNull(album.year?.toString(), songCount(album.songCount)).joinToString(" · "), color = Muted,
-                fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = open)
-        }
+    }
+}
+
+@Composable
+private fun AlbumCard(album: RemoteAlbum, actions: CatalogActions, style: TextStyle,
+    lines: Int, showFacts: Boolean) {
+    val open = Modifier.clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir álbum") {
+        actions.navigation.album(album.id)
+    }
+    // The cover, title and facts open the same album. A single target around
+    // the artist link avoids a separate, expanded touch area for the year.
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).then(open)) {
+        CatalogArtwork(album.cover, album.name, Modifier.fillMaxWidth().aspectRatio(1f))
+        Text(album.name, style = style, minLines = lines, maxLines = 2,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 9.dp))
+        Text(album.artist, color = Muted, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth().musicLink(MusicEntity.ARTIST, album.artistId)
+                .heightIn(min = 48.dp).wrapContentHeight())
+        if (showFacts) Text(listOfNotNull(album.year?.toString(), songCount(album.songCount)).joinToString(" · "), color = Muted,
+            fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -175,10 +246,16 @@ internal fun LazyListScope.artistGrid(artists: List<ArtistCard>, actions: Catalo
 
 internal fun <T> LazyListScope.grid(values: List<T>, columns: Int, prefix: String, cell: @Composable (T) -> Unit) {
     items((values.size + columns - 1) / columns, key = { "$prefix:$it" }, contentType = { prefix }) { row ->
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            repeat(columns) { i ->
-                Box(Modifier.weight(1f)) { values.getOrNull(row * columns + i)?.let { cell(it) } }
-            }
+        val start = row * columns
+        GridRow(values.subList(start, minOf(start + columns, values.size)), columns, cell)
+    }
+}
+
+@Composable
+private fun <T> GridRow(values: List<T>, columns: Int, cell: @Composable (T) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        repeat(columns) { i ->
+            Box(Modifier.weight(1f)) { values.getOrNull(i)?.let { cell(it) } }
         }
     }
 }

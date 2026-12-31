@@ -1,5 +1,8 @@
 package org.hirmos.android.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import androidx.core.net.toUri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -187,8 +190,9 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
                         label = { Text("Contraseña") },
                         textObfuscationMode = if (passwordVisible) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                         trailingIcon = { TextButton(onClick = { passwordVisible = !passwordVisible }) { Text(if (passwordVisible) "Ocultar" else "Ver") } },
-                        modifier = Modifier.fillMaxWidth()) }
+                        modifier = Modifier.fillMaxWidth().then(if (passwordVisible) Modifier else Modifier.maskedValue(password))) }
                     item {
+                        RecoveryLink(server, route != null, !state.busy)
                         Button(onClick = { val entered = password.text.toString(); password.edit { replace(0, length, "") }; passwordVisible = false; repository.login(server, email, entered) },
                             enabled = available && server.isNotBlank() && email.isNotBlank() && password.text.isNotEmpty(),
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
@@ -204,4 +208,26 @@ fun OnlineScreen(repository: OnlineRepository, model: PlaybackViewModel, back: (
             }
         }
     }
+}
+
+@Composable
+internal fun RecoveryLink(server: String, online: Boolean, enabled: Boolean) {
+    val context = LocalContext.current
+    var warning by remember(server, online) { mutableStateOf<String?>(null) }
+    TextButton(onClick = {
+        val address = runCatching { ServerAddress.parse(server, org.hirmos.android.BuildConfig.ALLOW_LAB_HTTP) }.getOrNull()
+        warning = when {
+            address == null -> "Comprueba la dirección del servidor Hirmos."
+            !online -> "Necesitas conexión para recuperar tu contraseña."
+            else -> try {
+                val browser = Intent(Intent.ACTION_VIEW, address.recoveryPage.toUri()).addCategory(Intent.CATEGORY_BROWSABLE)
+                context.startActivity(browser)
+                null
+            } catch (_: ActivityNotFoundException) { "No se encontró un navegador disponible." }
+            catch (_: SecurityException) { "No se pudo abrir la recuperación en el navegador." }
+        }
+    }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled) {
+        Text("Olvidé mi contraseña")
+    }
+    warning?.let { Text(it, color = Amber, modifier = Modifier.padding(bottom = 8.dp)) }
 }

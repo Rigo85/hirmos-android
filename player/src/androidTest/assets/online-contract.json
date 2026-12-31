@@ -88,6 +88,16 @@
         ] }
     ]
   },
+  "queueOperations": [
+    {"action":"add","placement":"queue","trackRefs":["track-reference"]},
+    {"action":"add","placement":"next","trackRefs":["second-reference"]},
+    {"action":"add","placement":"end","trackRefs":["track-reference","other"]},
+    {"action":"add-playlist","placement":"queue","playlistId":"20000000-0000-4000-8000-000000000001","playlistRevision":7},
+    {"action":"move","itemIds":["20000000-0000-4000-8000-000000000002"],"beforeId":null,"priority":false},
+    {"action":"remove","itemIds":["20000000-0000-4000-8000-000000000002"]},
+    {"action":"clear-upcoming"},
+    {"action":"undo","undoId":"20000000-0000-4000-8000-000000000001"}
+  ],
   "selectItem": {
     "commandId": "50000000-0000-4000-8000-000000000002",
     "expectedRevision": 1,

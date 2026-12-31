@@ -30,18 +30,30 @@ teléfono la dirección de Hirmos, que es quien se conecta a tu biblioteca.
 | --- | --- |
 | Pausar el escritorio desde el móvil | Usa los botones de **Control remoto**. El audio sigue en el escritorio. |
 | Llevarte la reproducción | Pulsa **Reproducir aquí**. La cola y la posición te acompañan. |
+| Guardar un favorito | Pulsa **⋮ → Añadir a Favoritos** en la canción o toca el corazón del reproductor ampliado. |
+| Elegir el próximo tema | En la canción, pulsa **⋮ → Reproducir a continuación**. |
+| Reordenar varias canciones | Abre **Cola → ⋮ → Seleccionar siguientes** y pulsa **Acciones**. |
+| Añadir música a una playlist | Usa **⋮ → Añadir a playlist** para una canción o **Añadir a… → Añadir álbum a playlist** para el disco completo. |
+| Crear una lista | Abre **Biblioteca → Playlists → Nueva playlist** o guarda la cola actual. |
+| Preparar una playlist para viajar | Abre la lista y pulsa la flecha de descarga. La copia se actualiza cuando tú lo pides. |
+| Escuchar tus favoritos sin red | Pulsa **Descargar Favoritos**. Los encontrarás en **Descargas → Playlists**. |
 | Guardar un álbum | Pulsa **Descargar álbum**. Puedes seguir escuchando mientras se guarda. |
 | Escuchar sin cobertura | En **Descargas**, elige **Sin conexión**. La cola local es independiente. |
 | Retomar la sesión compartida | Pulsa **Volver a online**. Hirmos sincroniza las escuchas pendientes de esa cuenta. |
 
 También puedes explorar artistas, consultar sus canciones populares, ver
-tu actividad y seguir letras sincronizadas cuando estén disponibles.
+tu actividad y ajustar el tiempo de las letras sincronizadas. En el
+reproductor ampliado puedes silenciar Hirmos y consultar incidencias de la
+sesión. Sin conexión puedes editar lo que sonará después desde **Cola**.
 Las descargas se guardan en el teléfono, separadas por servidor y cuenta.
 La app web conserva sus propias descargas.
 
-El cliente nativo sigue en desarrollo. Favoritos, playlists y la edición
-avanzada de la cola siguen disponibles en la web. Consulta la
-[guía de uso y pruebas](GUIDE.md) para ver el alcance actual.
+Android y la web comparten la [cola online](GUIDE.md#cola-online) y las
+playlists de tu cuenta. Puedes cambiar lo que viene después desde el móvil
+mientras sigues escuchando en el escritorio.
+
+En **☰ → [Mi cuenta](GUIDE.md#mi-cuenta)** puedes revisar tus sesiones,
+cambiar la contraseña y gestionar el envío opcional de escuchas a ListenBrainz.
 
 ## Compilar
 

@@ -2,6 +2,8 @@ package org.hirmos.android.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -91,6 +93,7 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
     var tab by rememberSaveable(inventory.owner) {
         mutableStateOf(when {
             view.entry?.single == true -> DownloadView.SONGS
+            view.entry?.selectionRequest != null -> DownloadView.PLAYLISTS
             view.entry?.isAlbum == false -> DownloadView.ARTISTS
             else -> DownloadView.ALBUMS
         })
@@ -108,20 +111,28 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
         }
     }
     val list = rememberLazyListState()
-    val entries = remember(library, tab, query) { library.rows(tab, query) }
+    var order by rememberSaveable(tab, inventory.owner) { mutableStateOf(tab.orders().first()) }
+    var stage by rememberSaveable(tab, inventory.owner) { mutableStateOf(DeviceFilter.ALL) }
+    val entries = remember(library, tab, query, order, stage) { library.rows(tab, query).arrange(tab, order, stage) }
     // Links open the whole local group without discarding the previous search or queue.
     val target = remember(library, linked) { linked?.let { (kind, id) -> library.link(kind, id) } }
     val detail = target ?: group?.let { id ->
         val kind = if (tab == DownloadView.ALBUMS) MusicEntity.ALBUM else MusicEntity.ARTIST
-        library.link(kind, id) ?: entries.firstOrNull { it.id == id }
+        if (tab == DownloadView.PLAYLISTS) entries.firstOrNull { it.id == id }
+        else library.link(kind, id) ?: entries.firstOrNull { it.id == id }
     }
-    val tracks = remember(detail, entries) { detail?.tracks ?: entries.flatMap { it.tracks } }
-    val queueIndex = remember(view.queue) { LocalQueueIndex(view.queue) }
-    val activeList = current != null && remember(queueIndex, tracks) { queueIndex.controls(tracks) }
+    val playlist = target == null && tab == DownloadView.PLAYLISTS
+    val tracks = remember(detail, entries, tab) {
+        detail?.tracks ?: if (tab == DownloadView.SONGS) entries.flatMap { it.tracks } else emptyList()
+    }
+    val queueIndex = remember(view.queue, view.baseOrder, view.entry) {
+        LocalQueueIndex(view.queue, view.baseOrder, allowSingleShortcut = view.entry?.single == true)
+    }
+    val activeList = current != null && remember(queueIndex, tracks, playlist) { queueIndex.controls(tracks, playlist) }
     // Browsing another selection may arm its initial order, but must not interrupt existing audio.
     var pendingShuffle by remember(inventory.owner, tracks, view.revision) { mutableStateOf(false) }
     val shuffled = if (activeList) view.shuffled else pendingShuffle
-    LaunchedEffect(tab, query, group) { list.scrollToItem(0) }
+    LaunchedEffect(tab, query, group, order, stage) { list.scrollToItem(0) }
     LaunchedEffect(lifecycle, model) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             model.connect()
@@ -136,14 +147,13 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
     CompositionLocalProvider(LocalMusicNavigation provides navigation) {
         Scaffold(containerColor = Background, topBar = {
             Column(Modifier.statusBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
                     if (detail != null) TextButton(onClick = goBack) { Text("Volver") }
-                    else Column(Modifier.weight(1f)) {
+                    else Column(Modifier.padding(end = 8.dp)) {
                         Eyebrow("SIN CONEXIÓN")
                         Text("Descargas", fontWeight = FontWeight.Bold, fontSize = 21.sp)
                     }
-                    if (detail != null) Spacer(Modifier.weight(1f))
                     if (!player.connected) TextButton(onClick = model::connect) { Text("Recuperar reproductor") }
                     else TextButton(onClick = model::requestOnline) { Text("Volver a online") }
                 }
@@ -167,7 +177,11 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
                         }
                     }
                     if (detail == null) item {
-                        Text(songCount(inventory.ready) + " · " + shortSize(inventory.bytes), color = Muted, fontSize = 14.sp)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(songCount(inventory.ready) + " · " + shortSize(inventory.bytes),
+                                modifier = Modifier.weight(1f), color = Muted, fontSize = 14.sp)
+                            DeviceTools(tab, order, stage) { key, phase -> order = key; stage = phase }
+                        }
                         ReportNote(inventory.owner, offline = true)
                         DownloadTabs(tab, offline = true) { tab = it }
                         OutlinedTextField(query, onValueChange = { query = it.take(180) }, singleLine = true,
@@ -184,7 +198,11 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
                             detail.image?.let { OfflineCover(it, Modifier.size(84.dp)) }
                             Column(Modifier.weight(1f).padding(start = 14.dp)) {
                                 val album = if (target != null) linked?.first == MusicEntity.ALBUM else tab == DownloadView.ALBUMS
-                                Eyebrow(if (album) "ÁLBUM" else "ARTISTA")
+                                Eyebrow(when {
+                                    target == null && tab == DownloadView.PLAYLISTS -> "PLAYLIST GUARDADA"
+                                    album -> "ÁLBUM"
+                                    else -> "ARTISTA"
+                                })
                                 Text(detail.title, fontWeight = FontWeight.Bold, fontSize = 23.sp, lineHeight = 28.sp)
                                 SavedCredit(detail)
                                 Text(detail.subtitle, color = Muted)
@@ -198,7 +216,7 @@ internal fun OfflineScreen(app: HirmosApplication, view: LocalView, model: Playb
                         }
                         detail == null && entries.isEmpty() -> item { Text("Sin resultados.", color = Muted) }
                         detail == null && tab != DownloadView.SONGS -> items(entries, key = { it.id }) { row ->
-                            val active = current != null && !player.ended && queueIndex.controls(row.tracks)
+                            val active = current != null && !player.ended && queueIndex.controls(row.tracks, playlist)
                             StoredRow(row, { group = row.id }, play = if (player.connected && row.tracks.isNotEmpty())
                                 ({ if (active) model.toggle() else model.playLocal(row.tracks) }) else null,
                                 playing = active && player.wantsPlayback)
@@ -247,20 +265,16 @@ internal fun LocalSong(track: Original, selected: Boolean, playing: Boolean,
     // The credit and title are sibling targets. A play action on the whole row would
     // have its centre inside the album link, including for accessibility actions.
     val select = Modifier.clickable(onClickLabel = "$action " + track.title, onClick = choose)
-    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-        OfflineCover(track, Modifier.size(44.dp).then(select))
-        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            Text(track.title, fontWeight = FontWeight.SemiBold, color = if (selected) Amber else TextColor,
-                maxLines = 2, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().then(select).heightIn(min = 26.dp).wrapContentHeight())
-            TrackLinks(track)
-        }
-        Row(select.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(time(track.durationMs), fontSize = 12.sp, color = Muted)
-            Icon(if (selected && playing) PauseIcon else PlayIcon, null,
-                Modifier.padding(start = 12.dp).size(18.dp), tint = if (selected) Amber else Muted)
-        }
-    }
+    SongRow(track.title, time(track.durationMs), selected, titleAction = select, leadingAction = select,
+        leading = {
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                OfflineCover(track, Modifier.size(40.dp))
+                Icon(if (selected && playing) PauseIcon else PlayIcon, "$action " + track.title,
+                    modifier = Modifier.background(Color.Black.copy(alpha = .66f), RoundedCornerShape(50)),
+                    tint = if (selected) Amber else Color.White)
+            }
+        },
+        credits = { TrackLinks(track) })
     HorizontalDivider(color = Line)
 }
 
@@ -303,32 +317,17 @@ internal fun SavedLyricsPanel(track: Original, positionMs: Long, seek: ((Long) -
             !ready -> PanelNotice("Cargando letra…")
             current == null && error != null -> PanelNotice(error.orEmpty()) { attempt++ }
             current == null -> PanelNotice("No hay una letra guardada para esta canción.")
-            else -> Column(Modifier.fillMaxSize()) {
-                if (current.synced) {
-                    fun save(offset: Long) {
-                        if (saving) return
-                        saving = true
-                        scope.launch {
-                            try { doc = assets.adjust(track, offset.coerceIn(-30_000, 30_000)); error = null }
-                            catch (e: CancellationException) { throw e }
-                            catch (_: Exception) { error = "No pudimos guardar el ajuste en el dispositivo." }
-                            finally { saving = false }
-                        }
+            else -> LyricsWithTiming(current, positionMs, seek, "Este dispositivo", error, enabled = !saving, offline = true) { delta ->
+                if (!saving) {
+                    saving = true
+                    val offset = if (delta == 0L) 0L else (current.adjustmentMs + delta).coerceIn(-30_000L, 30_000L)
+                    scope.launch {
+                        try { doc = assets.adjust(track, offset); error = null }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { error = "No pudimos guardar el ajuste en el dispositivo." }
+                        finally { saving = false }
                     }
-                    val shift = current.adjustmentMs
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(enabled = !saving && shift > -30_000, onClick = { save(shift - 100) }) { Text("− 0,1 s") }
-                        TextButton(enabled = !saving && shift != 0L, onClick = { save(0) }) {
-                            Text(String.format(java.util.Locale.forLanguageTag("es"), "%+.1f s", shift / 1000.0))
-                        }
-                        TextButton(enabled = !saving && shift < 30_000, onClick = { save(shift + 100) }) { Text("+ 0,1 s") }
-                    }
-                    Text("Ajuste local · Toca el valor para restablecerlo", color = Muted, fontSize = 12.sp,
-                        modifier = Modifier.align(Alignment.CenterHorizontally))
                 }
-                if (error != null) Text(error.orEmpty(), color = Amber)
-                Box(Modifier.weight(1f)) { LyricLines(current, positionMs, seek) }
             }
         }
     }
@@ -339,18 +338,19 @@ internal fun SavedLyricsPanel(track: Original, positionMs: Long, seek: ((Long) -
 private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: PlaybackViewModel,
     view: LocalView, panel: ListeningPanel?, show: (ListeningPanel?) -> Unit) {
     val queue = view.queue
+    val level by model.level.collectAsStateWithLifecycle()
+    val muted = level.percent == 0 && player.error == null
     val changeShuffle = { model.shuffleLocal(queue, !view.shuffled) }
     Surface(color = SurfaceColor) {
         Column(Modifier.navigationBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
             HorizontalDivider(color = Line)
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 val expand = Modifier.clickable(onClickLabel = "Abrir reproductor") { show(ListeningPanel.PLAYER) }
                 Row(Modifier.weight(1f).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OfflineCover(track, Modifier.size(48.dp).then(expand))
+                    OfflineCover(track, Modifier.size(48.dp).then(expand).miniCoverLabel(track.title))
                     Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                        Text(track.title, maxLines = 1, fontWeight = FontWeight.SemiBold, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth().then(expand).heightIn(min = 24.dp).wrapContentHeight())
+                        MiniSongTitle(track.title, expand, if (muted) "Silenciado" else null)
                         TrackLinks(track, CreditLayout.BAR)
                     }
                 }
@@ -360,8 +360,16 @@ private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: Play
             }
         }
     }
-    if (panel != null) ExpandedPlayer(panel, show) { largeType ->
-        if (panel != ListeningPanel.PLAYER) {
+    var volume by remember(panel, track.owner) { mutableStateOf(false) }
+    if (panel != null) ExpandedPlayer(panel, { volume = false; show(it) },
+        backToPlayer = if (volume) ({ volume = false }) else null) { largeType ->
+        if (volume) {
+            key(track.owner, view.revision) {
+                PlayerVolume(level, { model.setVolume(track.owner, it, localRevision = view.revision) }) { volume = false }
+            }
+            return@ExpandedPlayer
+        }
+        if (panel != ListeningPanel.PLAYER && !compactHeight()) {
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OfflineCover(track, Modifier.size(40.dp))
                 Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
@@ -376,14 +384,7 @@ private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: Play
         }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             when (panel) {
-                ListeningPanel.QUEUE -> {
-                    val list = rememberLazyListState(initialFirstVisibleItemIndex = player.index.coerceAtMost(queue.lastIndex))
-                    LazyColumn(Modifier.fillMaxSize(), state = list) {
-                        itemsIndexed(queue, key = { _, row -> row.ref }) { index, row ->
-                            LocalSong(row, index == player.index, player.wantsPlayback) { model.select(index) }
-                        }
-                    }
-                }
+                ListeningPanel.QUEUE -> LocalQueuePanel(view, player, model::select, model::editLocal)
                 ListeningPanel.LYRICS -> SavedLyricsPanel(track, player.positionMs, model::seek)
                 ListeningPanel.PLAYER -> {
                     val side = minOf(328.dp, maxWidth * .8f,
@@ -393,7 +394,14 @@ private fun LocalPlayerBar(track: Original, player: PlaybackUiState, model: Play
                         horizontalAlignment = Alignment.CenterHorizontally) {
                         OfflineCover(track, Modifier.size(side), 640)
                         Column(Modifier.fillMaxWidth()) {
-                            Text("Sin conexión · " + player.status, color = Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(if (muted) "Sin conexión · Silenciado" else "Sin conexión · " + player.status,
+                                    color = Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f))
+                                PlayerOptions(null) { close ->
+                                    VolumeOption { close(); volume = true }
+                                }
+                            }
                             Text(track.title, fontSize = 23.sp, lineHeight = 27.sp, fontWeight = FontWeight.Bold,
                                 modifier = Modifier.padding(vertical = 4.dp))
                             TrackLinks(track, CreditLayout.PLAYER)

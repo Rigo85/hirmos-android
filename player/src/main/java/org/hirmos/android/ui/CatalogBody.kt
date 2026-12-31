@@ -25,11 +25,13 @@ import org.hirmos.android.network.*
 @Composable
 internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats: LibraryStats?,
     playing: CatalogPlayback, controls: CatalogControls, available: Boolean, remaining: Long, modifier: Modifier,
-    saved: Boolean = false) {
+    saved: Boolean, enterLocal: () -> Unit) {
     val lists = LibrarySection.entries.associateWith { section ->
         key(section, section == LibrarySection.ARTISTS && state.withAlbums) { rememberLazyListState() }
     }
     val home = rememberLazyListState()
+    val favorites = rememberLazyListState()
+    val playlists = rememberLazyListState()
     val results = key(state.searchTerm) { rememberLazyListState() }
     val details = state.history.map { detail ->
         key(detail.key) {
@@ -41,6 +43,8 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
     val list = details.lastOrNull()?.first ?: when (state.destination) {
         Destination.LIBRARY -> lists.getValue(state.section)
         Destination.HOME -> home
+        Destination.FAVORITES -> favorites
+        Destination.PLAYLISTS -> playlists
         Destination.SEARCH -> results
     }
     LaunchedEffect(state.message) {
@@ -58,11 +62,15 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
         // Keep this visit stable, including its filter, if the network changes while it is open.
         val offlineVisit = rememberSaveable { device?.network == false }
         downloads.SaveableStateProvider(if (offlineVisit) "downloads:local" else "downloads") {
-            DownloadScreen(modifier, offlineVisit)
+            DownloadScreen(modifier, offlineVisit, enterLocal)
         }
         return
     }
     val detail = state.detail
+    if (detail is Detail.Playlist) {
+        key(detail.key) { PlaylistDetail(detail.page, state, actions, list, modifier) }
+        return
+    }
     val link = detail as? Detail.Saved
     if (device != null && link != null) {
         key(link.key) { SavedDetail(link, device, modifier, list) }
@@ -80,7 +88,7 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
         val columns = ((width - horizontal * 2 + 14.dp) / (150.dp * fontScale.coerceIn(1f, 1.2f))).toInt().coerceIn(2, 5)
         LazyColumn(Modifier.width(width).fillMaxHeight(), state = list,
             contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 18.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            verticalArrangement = Arrangement.spacedBy(CatalogItemSpacing)) {
             if (state.message != null) item {
                 Surface(color = SurfaceRaised, shape = MaterialTheme.shapes.medium) {
                     Column(Modifier.fillMaxWidth().padding(14.dp)) {
@@ -91,7 +99,7 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
                 }
             }
             when (val detail = state.detail) {
-                is Detail.Saved -> Unit
+                is Detail.Saved, is Detail.Playlist -> Unit
                 is Detail.Album -> albumDetail(detail, actions)
                 is Detail.Artist -> artistDetail(detail, actions, columns, details.last().second)
                 is Detail.Recent -> recentPage(detail, actions)
@@ -119,12 +127,26 @@ internal fun CatalogBody(state: OnlineState, repository: OnlineRepository, stats
                 }
                 null -> when (state.destination) {
                     Destination.HOME -> homePage(state, actions, columns)
+                    Destination.FAVORITES -> favoritePage(state, actions)
+                    Destination.PLAYLISTS -> playlistIndex(state, actions)
                     Destination.SEARCH -> if (state.results == null || state.results.term != state.searchTerm) item {
                         CatalogTitle("BUSCAR", "Encuentra tu música")
                         Text("Busca un artista, un álbum o una canción en la barra superior.", color = Muted)
                     } else searchResults(state.results, actions, columns)
                     Destination.LIBRARY -> {
-                        item { CatalogTitle("TU COLECCIÓN", "Tu biblioteca") }
+                        item {
+                            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                                itemVerticalAlignment = Alignment.CenterVertically) {
+                                CatalogTitle("TU COLECCIÓN", "Tu biblioteca")
+                                TextButton(enabled = state.canNavigate, onClick = {
+                                    repository.navigate(Destination.PLAYLISTS, device = device?.network == false)
+                                }) {
+                                    Icon(PlaylistIcon, null, Modifier.size(20.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Playlists")
+                                }
+                            }
+                        }
                         item { LibraryTabs(state, stats, state.canNavigate, repository) }
                         libraryPage(state, actions, columns)
                     }

@@ -8,7 +8,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.hirmos.android.network.AccessRecord
 import org.hirmos.android.network.OnlineFailure
+import org.hirmos.android.network.OnlineGateway
 import org.hirmos.android.network.RemoteAlbum
+import org.hirmos.android.network.PlaylistSummary
 import java.io.File
 import java.util.UUID
 
@@ -22,6 +24,8 @@ internal data class Downloads(
     val notice: String? = null,
     val preparing: Boolean = false,
     val assetNote: String? = null,
+    val preparingList: String? = null,
+    val removing: Boolean = false,
 ) {
     val enabled get() = inventory != null && !busy && !scheduled
 }
@@ -37,6 +41,8 @@ internal class DownloadController(
         File(app.noBackupFilesDir, "originals"), OriginalTransport(org.hirmos.android.BuildConfig.ALLOW_LAB_HTTP)),
     private val assets: AssetReader? = null,
     private val albumReader: (suspend (AccessRecord, String) -> RemoteAlbum)? = null,
+    private val selectionReader: OnlineGateway? = null,
+    private val canRemove: () -> Boolean = { true },
 ) {
     private val mutable = MutableStateFlow(Downloads())
     val state = mutable.asStateFlow()
@@ -86,6 +92,7 @@ internal class DownloadController(
     private val retry = mutableMapOf<String, Long>()
     private var preparation: Job? = null
     private var updating: Job? = null
+    private val nextSnapshot = mutableMapOf<String, Long>()
 
     fun cancelAssets() {
         preparation?.cancel()
@@ -205,11 +212,96 @@ internal class DownloadController(
         scope.launch { read(auth, auth.ownerKey(), verify = true) }
     }
 
-    fun save(owner: String, plan: SavePlan) = change(owner, true) { shelf.keep(owner, plan) }
-    fun resume(plan: Selection) = change(plan.owner, true) { shelf.resume(plan) }
-    fun remove(plan: Selection) = change(plan.owner, false) { shelf.remove(plan) }
+    fun saveFavorites(owner: String) = saveSelection(owner, null)
+    fun savePlaylist(owner: String, list: PlaylistSummary) = saveSelection(owner, list)
+    private fun saveSelection(owner: String, list: PlaylistSummary?) {
+        val reader = selectionReader ?: return
+        val key = list?.let { SavePlan.playlist(it.id) } ?: SavePlan.FAVORITES
+        val name = if (list == null) "Favoritos" else "la playlist"
+        val auth = access.value ?: return
+        val before = state.value
+        if (!before.enabled || before.owner != owner || auth.ownerKey() != owner) return
+        if ((nextSnapshot[owner] ?: 0) > SystemClock.elapsedRealtime()) {
+            mutable.value = before.copy(notice = "Espera un momento antes de volver a descargar $name.")
+            return
+        }
+        val expected = before.inventory?.byKey?.get(key)?.info?.requestId
+        cancelAssets()
+        mutable.value = state.value.copy(busy = true, preparingList = name, notice = null)
+        updating = scope.launch {
+            fun done(note: String?) {
+                if (access.value === auth) mutable.value = state.value.copy(busy = false, preparingList = null, notice = note)
+            }
+            try {
+                val plan = withTimeout(60_000) {
+                    if (list == null) reader.favoritePlan(auth) { access.value === auth }
+                    else reader.playlistPlan(auth, list) { access.value === auth }
+                }
+                ensureActive()
+                if (access.value !== auth) return@launch
+                if (plan == null) {
+                    done(if (list == null) "Favoritos está vacío. La copia guardada no cambió."
+                        else "La playlist está vacía. La copia guardada no cambió.")
+                    return@launch
+                }
+                done(null)
+                change(owner) {
+                    shelf.keep(owner, plan) { current ->
+                        current == expected && access.value === auth && auth.session.expiresAt > System.currentTimeMillis()
+                    }
+                }
+            } catch (_: TimeoutCancellationException) {
+                done("Se agotó el tiempo de preparación. No se cambió la copia de $name.")
+            } catch (e: CancellationException) { throw e }
+            catch (e: OnlineFailure) {
+                nextSnapshot[owner] = SystemClock.elapsedRealtime() + e.retryAfterMs
+                done(if (list == null && e.kind == OnlineFailure.Kind.UNAVAILABLE)
+                    "No pudimos obtener todos tus favoritos. No se cambió la copia guardada." else e.userMessage)
+            } catch (_: Exception) { done("No pudimos preparar $name. La copia guardada no cambió.") }
+        }
+    }
+
+    fun cancelSelection() {
+        val name = state.value.preparingList ?: return
+        updating?.cancel()
+        mutable.value = state.value.copy(busy = false, preparingList = null, notice = "Preparación de $name cancelada.")
+    }
+
+    fun save(owner: String, plan: SavePlan) = change(owner) { shelf.keep(owner, plan) }
+    fun resume(plan: Selection) = change(plan.owner) { shelf.resume(plan) }
+    fun remove(plan: RemovalPlan) {
+        val auth = access.value ?: return
+        val owner = plan.owner
+        val before = state.value
+        if (auth.ownerKey() != owner || before.owner != owner) return
+        if (!before.enabled || before.preparing || plan.inProgress || !canRemove()) {
+            mutable.value = before.copy(notice = "Espera a que terminen las transferencias y sal de la reproducción sin conexión para quitar descargas.")
+            return
+        }
+        // This flag also gates opening the local player while the file transaction is running.
+        mutable.value = before.copy(busy = true, removing = true, notice = null)
+        scope.launch {
+            serial.withLock {
+                if (access.value !== auth) return@withLock
+                try {
+                    val after = withContext(Dispatchers.IO) {
+                        shelf.remove(plan) { access.value === auth && canRemove() }
+                    }
+                    if (access.value === auth) mutable.value = Downloads(owner, after,
+                        notice = if (plan.selected.size == 1) "Selección retirada del dispositivo."
+                            else "${plan.selected.size} selecciones retiradas del dispositivo.")
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    val latest = withContext(Dispatchers.IO) { runCatching { shelf.inventory(owner) }.getOrNull() }
+                    if (access.value === auth) mutable.value = Downloads(owner, latest, notice =
+                        if (e is SelectionChanged) "Las descargas cambiaron. Verifica los archivos y revisa el resumen antes de confirmar otra vez."
+                        else "No se completó la limpieza. Pulsa Verificar para comprobar los archivos pendientes.")
+                }
+            }
+        }
+    }
     fun dismiss() { mutable.value = state.value.copy(notice = null) }
-    private fun change(owner: String, download: Boolean, block: () -> Unit) {
+    private fun change(owner: String, block: () -> Unit) {
         val auth = access.value ?: return
         val before = state.value
         if (owner != auth.ownerKey() || owner != before.owner || !before.enabled) return
@@ -227,9 +319,8 @@ internal class DownloadController(
                         withContext(Dispatchers.IO) { shelf.pause(owner) }
                         return@withLock
                     }
-                    if (!download || snapshot.songs.values.none { it.state == FileState.QUEUED }) {
+                    if (snapshot.songs.values.none { it.state == FileState.QUEUED }) {
                         mutable.value = Downloads(owner, snapshot, notice = when {
-                            !download -> "Selección retirada del dispositivo."
                             snapshot.songs.values.any { it.retryAt > System.currentTimeMillis() } ->
                                 "Espera a que termine la pausa del servidor para reintentar."
                             else -> "Guardado en Descargas."
@@ -323,7 +414,7 @@ internal class DownloadController(
     }
 
     fun pause(token: String? = null) {
-        if (token == null) cancelAssets()
+        if (token == null) { cancelSelection(); cancelAssets() }
         val entry = run ?: return
         if (token == null || token == entry.token) stop(entry)
     }

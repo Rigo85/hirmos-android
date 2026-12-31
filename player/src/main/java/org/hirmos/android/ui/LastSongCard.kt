@@ -67,15 +67,13 @@ internal fun LastSongPlayer(track: RemoteTrack, position: Long, panel: Listening
     val original = device.original(track.id)
     Column(Modifier.fillMaxWidth().background(SurfaceColor)) {
         HorizontalDivider(color = Line)
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             val expand = Modifier.clickable(onClickLabel = "Abrir reproductor") { show(ListeningPanel.PLAYER) }
             CurrentCover(track, Modifier.size(48.dp).then(expand), 128)
             Column(Modifier.weight(1f)) {
-                Text(track.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth().then(expand).heightIn(min = 24.dp))
+                MiniSongTitle(track.title, expand, "Última canción · " + time(position) + " · Sin control")
                 TrackLinks(track, CreditLayout.BAR)
-                Text("Última canción · " + time(position) + " · Sin control", fontSize = 12.sp, color = Muted)
             }
             IconButton(onClick = { show(ListeningPanel.PLAYER) }) { Icon(ExpandIcon, "Abrir última canción") }
             if (original != null && !device.remoteAudio) {

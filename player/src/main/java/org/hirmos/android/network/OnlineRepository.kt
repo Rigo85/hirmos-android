@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.hirmos.android.data.AccessStore
 
 enum class AccessPhase { INITIAL, LOGIN, READY, UNREACHABLE }
-enum class Destination { HOME, SEARCH, LIBRARY }
+enum class Destination { HOME, SEARCH, LIBRARY, FAVORITES, PLAYLISTS }
 enum class LibrarySection { ALBUMS, ARTISTS, TRACKS, GENRES }
 
 sealed interface Detail {
@@ -21,6 +21,7 @@ sealed interface Detail {
     data class Year(override val key: Long, val year: Int, val page: AlbumPage) : Detail
     data class Recent(override val key: Long, val page: SongPage) : Detail
     data class Listening(override val key: Long, val page: Habits) : Detail
+    data class Playlist(override val key: Long, val page: PlaylistPage) : Detail
 }
 
 data class OnlineState(
@@ -32,6 +33,11 @@ data class OnlineState(
     val albums: List<RemoteAlbum> = emptyList(), val nextCursor: String? = null, val libraryLoaded: Boolean = false,
     val destination: Destination = Destination.HOME, val section: LibrarySection = LibrarySection.ALBUMS,
     val withAlbums: Boolean = false, val artists: ArtistPage? = null, val songs: SongPage? = null,
+    val favorites: SongPage? = null, val favoriteMarks: Map<String, Boolean> = emptyMap(),
+    val changingFavorite: String? = null, val favoriteError: String? = null,
+    val playlists: List<PlaylistSummary>? = null, val playlistDialog: PlaylistDialog? = null,
+    val playlistNotice: String? = null,
+    val settings: AccountPanel? = null,
     val genres: List<Genre>? = null, val home: LibraryHome? = null, val results: LibraryResults? = null,
     val history: List<Detail> = emptyList(), val catalogRevision: Long = 0,
     // Only navigation or an explicit filter changes the selected library. A radio event never does.
@@ -42,8 +48,11 @@ data class OnlineState(
     val album get() = (detail as? Detail.Album)?.album
     val focusTrackId get() = (detail as? Detail.Album)?.focus
     val artistResults get() = detail as? Detail.Artist
+    fun isFavorite(track: RemoteTrack) = favoriteMarks[track.id] ?: track.favorite
     val loaded get() = when (destination) {
         Destination.HOME -> home != null
+        Destination.FAVORITES -> favorites != null
+        Destination.PLAYLISTS -> playlists != null
         Destination.SEARCH -> true
         Destination.LIBRARY -> when (section) {
             LibrarySection.ALBUMS -> libraryLoaded
@@ -75,7 +84,16 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         private set
 
     internal var lastSong: org.hirmos.android.online.LastSong? = null
+    private fun newTiming() = LyricAdjustments(scope, now,
+        read = { track -> authorized { gateway.lyrics(it, track) } },
+        write = { track, ms -> authorized { gateway.adjustLyrics(it, track, ms) } })
+    internal var timing = newTiming()
+        private set
+
     private fun replaceAccess(access: AccessRecord?) {
+        timing.close()
+        timing = newTiming()
+        settings.reset()
         lastSong = null
         artworkPool.close()
         artworkPool = ArtworkPool(scope, ::artwork)
@@ -86,6 +104,30 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     private var work: Job? = null
     private var generation = 0L
     private var parked = false
+
+    val lists = PlaylistActions(mutable, gateway, ::ready, ::cancelRead, now) { writing, block ->
+        submit(playlistWrite = writing) { block(requireNotNull(credential.value), generation) }
+    }
+
+    val settings = AccountActions(mutable, gateway, ::cancelRead, now, ::invalidate, ::rotateAccess) { writing, block ->
+        submit(accountWrite = writing) { block(requireNotNull(credential.value)) }
+    }
+
+    private suspend fun rotateAccess(previous: AccessRecord, next: AccessRecord) {
+        if (credential.value !== previous || previous.server != next.server ||
+            previous.session.account.id != next.session.account.id || next.cookie == null || next.cookie == previous.cookie)
+            throw OnlineFailure(OnlineFailure.Kind.ACCOUNT_CHANGED)
+        // A successful password change has already revoked the previous credential on the server.
+        try { storage { store.write(next) } }
+        catch (failure: OnlineFailure) {
+            invalidate()
+            throw failure
+        }
+        currentCoroutineContext().ensureActive()
+        record = next
+        replaceAccess(next)
+        mutable.value = state.value.copy(account = next.session.account)
+    }
 
     /** Preserve the credential envelope, including an expired profile, without starting session validation. */
     internal suspend fun park(): AccessRecord? {
@@ -187,12 +229,14 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
     }
 
     fun navigate(destination: Destination, section: LibrarySection = state.value.section, device: Boolean = false) {
-        if (!state.value.canNavigate) return
+        if (!state.value.canNavigate || state.value.playlistDialog != null) return
         cancelRead()
         val before = state.value
         mutable.value = before.copy(destination = destination, section = section, history = emptyList(),
             deviceRoot = device, message = null, failure = null)
         if (!device && destination == Destination.HOME && before.home != null) loadPage()
+        if (!device && destination == Destination.FAVORITES && before.favorites != null) loadPage()
+        if (!device && destination == Destination.PLAYLISTS && before.playlists != null) loadPage()
     }
 
     fun selectDeviceRoot(selected: Boolean) {
@@ -222,23 +266,69 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
 
     fun back(): Boolean {
         if (state.value.phase != AccessPhase.READY) return false
+        if (state.value.settings != null) {
+            settings.back()
+            return true
+        }
+        if (state.value.playlistDialog != null) {
+            lists.dismiss()
+            return true
+        }
         if (cancelRead()) return true
         val before = state.value
         if (before.busy) return true
         mutable.value = when {
             before.detail != null -> before.copy(history = before.history.dropLast(1), message = null, failure = null)
+            before.destination == Destination.PLAYLISTS -> before.copy(destination = Destination.LIBRARY, message = null, failure = null)
             before.destination != Destination.HOME -> before.copy(destination = Destination.HOME, message = null, failure = null)
             else -> return false
         }
         return true
     }
+    fun dismissFavoriteError() {
+        val before = state.value
+        if (before.favoriteError != null) mutable.value = before.copy(favoriteError = null, failure = null)
+    }
+
+    /** Serialize a write with offset reads. Never move a heart or a cursor on an unconfirmed PUT. */
+    fun setFavorite(track: RemoteTrack, favorite: Boolean, expected: OnlineState) {
+        val before = state.value
+        if (!ready() || before !== expected || before.isFavorite(track) == favorite) return
+        val access = credential.value ?: return
+        submit(changingFavorite = track.id) {
+            gateway.setFavorite(access, track.id, favorite)
+            currentCoroutineContext().ensureActive()
+            if (credential.value !== access) return@submit
+            val page = before.favorites?.let { loaded ->
+                val remaining = loaded.tracks.filterNot { it.id == track.id }
+                val updated = if (favorite) listOf(track.copy(favorite = true)) + remaining else remaining
+                // The server orders newest first. A cursor counts references, including unavailable rows.
+                val delta = updated.size - loaded.tracks.size
+                SongPage(updated, loaded.nextCursor?.let { (it.toLong() + delta).coerceAtLeast(0).toString() })
+            }
+            mutable.value = state.value.copy(favorites = page, favoriteMarks = before.favoriteMarks + (track.id to favorite))
+        }
+    }
+
     fun loadPage(more: Boolean = false, filter: Boolean = state.value.withAlbums, refresh: Boolean = false) {
-        if (!ready() || state.value.detail != null) return
+        if (!ready() || state.value.detail != null || state.value.playlistDialog != null || state.value.settings != null) return
         val before = state.value
         submit {
             val access = requireNotNull(credential.value)
             val result = when (before.destination) {
                 Destination.HOME -> before.copy(home = gateway.home(access))
+                Destination.PLAYLISTS -> before.copy(playlists = gateway.playlists(access))
+                Destination.FAVORITES -> {
+                    val cursor = if (more) before.favorites?.nextCursor ?: return@submit else null
+                    val page = gateway.favorites(access, cursor)
+                    validateCursor(cursor, page.nextCursor)
+                    val tracks = (if (more) before.favorites?.tracks.orEmpty() else emptyList()) + page.tracks
+                    val marks = before.favoriteMarks.toMutableMap()
+                    // Only a complete response can establish absence. A page says nothing about later pages.
+                    if (page.nextCursor == null) marks.keys.forEach { marks[it] = false }
+                    tracks.forEach { marks[it.id] = true }
+                    before.copy(favorites = page.copy(tracks = tracks.distinctBy { it.id }), favoriteMarks = marks)
+                }
                 Destination.SEARCH -> return@submit
                 Destination.LIBRARY -> when (before.section) {
                     LibrarySection.ALBUMS -> {
@@ -289,7 +379,7 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         if (credential.value !== access) throw OnlineFailure(OnlineFailure.Kind.SESSION)
         return result
     }
-    suspend fun lyrics(track: String) = authorized { gateway.lyrics(it, track) }
+    suspend fun lyrics(track: String) = timing.load(track)
     suspend fun lookup(ids: List<String>) = authorized { gateway.lookup(it, ids.distinct()) }
 
     suspend fun previewTrack(id: String): RemoteTrack? {
@@ -495,13 +585,16 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
         storage { store.write(retained) }
     }
     private fun submit(replace: Boolean = false, session: Boolean = false,
-        target: Detail.Saved? = null, action: suspend () -> Unit) {
+        target: Detail.Saved? = null, changingFavorite: String? = null, playlistWrite: Boolean = false, accountWrite: Boolean = false,
+        action: suspend () -> Unit) {
         if (parked || !replace && state.value.busy) return
         val old = work
         if (replace) old?.cancel()
         val own = ++generation
-        val reading = !replace && !session && state.value.phase == AccessPhase.READY
-        mutable.value = mutable.value.copy(busy = true, validatingSession = false, reading = reading, pending = target, message = null, failure = null)
+        val reading = !replace && !session && changingFavorite == null && !playlistWrite && !accountWrite &&
+            state.value.phase == AccessPhase.READY
+        mutable.value = mutable.value.copy(busy = true, validatingSession = false, reading = reading, pending = target,
+            changingFavorite = changingFavorite, favoriteError = null, message = null, failure = null)
         work = scope.launch {
             try {
                 if (replace) old?.join()
@@ -517,12 +610,18 @@ class OnlineRepository(private val gateway: OnlineGateway, private val store: Ac
                     (record?.cookie != null && state.value.phase != AccessPhase.READY)) {
                     mutable.value = mutable.value.copy(phase = AccessPhase.UNREACHABLE)
                 }
-                mutable.value = mutable.value.copy(message = e.userMessage, failure = e.kind, retryAt = now() + e.retryAfterMs)
+                // A heart can be far down a list or in the player sheet, away from the catalog banner.
+                val favorite = changingFavorite != null && state.value.phase == AccessPhase.READY
+                val dialog = state.value.playlistDialog
+                mutable.value = mutable.value.copy(message = e.userMessage.takeUnless { favorite || dialog != null },
+                    playlistDialog = dialog?.copy(problem = e.kind),
+                    favoriteError = e.userMessage.takeIf { favorite }, failure = e.kind, retryAt = now() + e.retryAfterMs)
             } catch (e: IllegalArgumentException) {
                 ensureActive()
                 mutable.value = mutable.value.copy(phase = if (state.value.phase == AccessPhase.INITIAL) AccessPhase.LOGIN else state.value.phase,
                     message = e.message ?: "Revisa los datos ingresados.")
-            } finally { if (generation == own) mutable.value = mutable.value.copy(busy = false, validatingSession = false, pending = null, reading = false) }
+            } finally { if (generation == own) mutable.value = mutable.value.copy(busy = false, validatingSession = false,
+                pending = null, reading = false, changingFavorite = null) }
         }
     }
     private suspend fun <T> storage(block: () -> T): T = try { withContext(Dispatchers.IO) { block() } }

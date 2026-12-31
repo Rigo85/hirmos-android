@@ -17,10 +17,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.hirmos.android.network.*
@@ -42,7 +47,7 @@ internal fun LazyListScope.homePage(state: OnlineState, actions: CatalogActions,
     val home = state.home ?: return
     if (home.recent.isNotEmpty()) {
         item(key = "activity-title") {
-            HomeTitle("TU ACTIVIDAD", "Escuchado recientemente", "Ver todos", actions.enabled) {
+            HomeTitle("", "Recientes", "Ver todos", actions.enabled) {
                 actions.repository.openRecent()
             }
         }
@@ -77,13 +82,13 @@ internal fun LazyListScope.homePage(state: OnlineState, actions: CatalogActions,
 @Composable
 private fun HomeTitle(label: String, title: String, link: String? = null, enabled: Boolean = true,
     onClick: () -> Unit = {}) {
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 24.dp)) {
-        val stacked = maxWidth / LocalDensity.current.fontScale < 276.dp
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(top = if (label.isBlank()) 6.dp else 16.dp)) {
+        val stacked = maxWidth / LocalDensity.current.fontScale < (if (label.isBlank()) 218.dp else 276.dp)
         val copy = @Composable { modifier: Modifier ->
             Column(modifier) {
-                Eyebrow(label, maxLines = 2)
+                if (label.isNotBlank()) Eyebrow(label, maxLines = 2)
                 Text(title, fontSize = 25.sp, lineHeight = 31.sp, fontWeight = FontWeight.Bold,
-                    letterSpacing = (-.6).sp, modifier = Modifier.padding(top = 6.dp).semantics { heading() })
+                    letterSpacing = (-.6).sp, modifier = Modifier.padding(top = if (label.isBlank()) 0.dp else 6.dp).semantics { heading() })
             }
         }
         val action = @Composable {
@@ -92,7 +97,7 @@ private fun HomeTitle(label: String, title: String, link: String? = null, enable
             }
         }
         if (stacked) Column { copy(Modifier); action() }
-        else Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        else Row(verticalAlignment = if (label.isBlank()) Alignment.CenterVertically else Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             copy(Modifier.weight(1f))
             action()
         }
@@ -112,42 +117,115 @@ internal fun NowCard(track: RemoteTrack, actions: CatalogActions) {
     Surface(shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, Line)) {
         BoxWithConstraints(Modifier.fillMaxWidth().background(Brush.linearGradient(colors))) {
             val wide = maxWidth >= 560.dp
-            val compact = maxWidth / LocalDensity.current.fontScale < 260.dp
-            Row(Modifier.fillMaxWidth().background(Brush.radialGradient(listOf(Amber.copy(alpha = .12f), Color.Transparent),
+            val scale = LocalDensity.current.fontScale
+            val compact = maxWidth / scale < 260.dp
+            // The same surface also appears in "On this device", without online actions.
+            val options = LocalPlaylists.current != null || LocalFavorites.current != null
+            val spacing = when { wide -> 28.dp; !options -> 16.dp; maxWidth < 320.dp -> 8.dp; else -> 10.dp }
+            val inset = if (wide) 22.dp else 14.dp
+            val end = if (options && !wide) 6.dp else inset
+            val vertical = if (options && !wide) 12.dp else inset
+            val side = when {
+                wide -> 140.dp
+                compact || (options && maxWidth < 320.dp) -> 68.dp
+                options -> 84.dp
+                else -> 92.dp
+            }
+            val remaining = maxWidth - inset - end - side - spacing
+            val localBelow = !options && (compact || remaining < 108.dp || (!wide && state.transfer != null))
+            // Reserve the column on the right even when playback changes.
+            val textWidth = remaining - 48.dp - 4.dp
+            val lowerTitle = options && !wide && textWidth / scale < 128.dp &&
+                needsFullWidthTitle(track.title, textWidth)
+            val wrapCredits = options && (textWidth / scale < 128.dp ||
+                (!wide && needsFullWidthCredits(track, textWidth)))
+            Column(Modifier.fillMaxWidth().background(Brush.radialGradient(listOf(Amber.copy(alpha = .12f), Color.Transparent),
                 center = Offset(constraints.maxWidth * .12f, with(LocalDensity.current) { 75.dp.toPx() }),
-                radius = constraints.maxWidth.coerceAtLeast(1) * .45f)).padding(if (wide) 22.dp else 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (wide) 28.dp else 16.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                val albumId = track.albumId
-                val cover = Modifier.size(if (wide) 140.dp else if (compact) 68.dp else 92.dp)
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CurrentCover(track, if (albumId == null) cover else
-                        cover.clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir álbum") {
+                radius = constraints.maxWidth.coerceAtLeast(1) * .45f))
+                .padding(start = inset, end = end, top = vertical, bottom = if (wrapCredits) 6.dp else vertical)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val albumId = track.albumId
+                    val cover = Modifier.size(if (lowerTitle && state.showToggle) 92.dp else side)
+                    val artwork = if (options && albumId != null) cover.semantics {
+                        contentDescription = "Portada de " + track.album.ifBlank { track.title }
+                    } else cover
+                    CurrentCover(track, if (albumId == null) artwork else
+                        artwork.clickable(enabled = actions.navigation.enabled, onClickLabel = "Abrir álbum",
+                            role = if (options) Role.Button else null) {
                             actions.navigation.album(albumId, track.id)
                         })
-                    if (compact && state.showToggle) {
-                        Spacer(Modifier.height(6.dp))
-                        ContinueButton(actions)
+                    if (lowerTitle) Spacer(Modifier.weight(1f))
+                    else Column(Modifier.weight(1f).padding(start = spacing, end = if (options) 4.dp else 0.dp)) {
+                        if (wide) Eyebrow("CONTINÚA DONDE ESTABAS")
+                        val centered = options && !wide && !wrapCredits
+                        Text(track.title, fontWeight = FontWeight.Bold,
+                            fontSize = when { wide -> 28.sp; options -> 18.sp; else -> 19.sp },
+                            lineHeight = if (wide) 32.sp else 22.sp, letterSpacing = (-.6).sp,
+                            modifier = if (centered) Modifier.heightIn(min = 48.dp)
+                                .wrapContentHeight(Alignment.Bottom).padding(bottom = 2.dp) else Modifier)
+                        if (!wrapCredits) TrackLinks(track, if (wide) CreditLayout.HOME else CreditLayout.TRACK)
+                        if (!options && !localBelow) LocalCardActions(actions, wide)
+                    }
+                    if (options) Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        SongOptions(track, compact = true)
+                        if (state.showToggle) ContinueButton(actions)
                     }
                 }
-                Column(Modifier.weight(1f)) {
-                    if (wide) Eyebrow("CONTINÚA DONDE ESTABAS")
-                    Text(track.title, fontWeight = FontWeight.Bold, fontSize = if (wide) 28.sp else 19.sp,
-                        lineHeight = if (wide) 32.sp else 22.sp, letterSpacing = (-.6).sp)
-                    TrackLinks(track, if (wide) CreditLayout.HOME else CreditLayout.LIST)
-                    if (!compact || state.transfer != null) {
-                        Row(Modifier.padding(top = if (wide) 16.dp else 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            if (state.showToggle && !compact) ContinueButton(actions)
-                            if (state.transfer != null) TextButton(onClick = actions.controls.claim,
-                                enabled = state.canPlay, contentPadding = PaddingValues(0.dp)) {
-                                Text(state.transfer, fontSize = 13.sp, lineHeight = 17.sp)
-                            }
-                        }
-                    }
+                if (wrapCredits) {
+                    Spacer(Modifier.height(6.dp))
+                    if (lowerTitle) Text(track.title, fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp, lineHeight = 22.sp, letterSpacing = (-.6).sp)
+                    TrackLinks(track)
                 }
+                if (localBelow) LocalCardActions(actions, wide)
+                if (options && state.transfer != null) TransferButton(actions, state.transfer)
             }
         }
+    }
+}
+
+// When text is magnified, give the title full width if it would split a word or take over the row.
+@Composable
+private fun needsFullWidthTitle(title: String, width: Dp): Boolean {
+    val limit = with(LocalDensity.current) { width.roundToPx() }
+    if (limit <= 0) return true
+    val meter = rememberTextMeasurer()
+    val style = LocalTextStyle.current.copy(fontWeight = FontWeight.Bold, fontSize = 18.sp,
+        lineHeight = 22.sp, letterSpacing = (-.6).sp)
+    return meter.measure(title, style, maxLines = 3, constraints = Constraints(maxWidth = limit)).hasVisualOverflow ||
+        meter.measure(title.replace(' ', '\n'), style, softWrap = false).size.width > limit
+}
+
+// Two stacked 48 dp links leave a large gap under the artist. When the album
+// cannot fit beside the artist on two lines, give both links the whole card.
+@Composable
+private fun needsFullWidthCredits(track: RemoteTrack, width: Dp): Boolean {
+    if (track.artist.isBlank() || track.album.isBlank()) return false
+    val meter = rememberTextMeasurer()
+    val style = LocalTextStyle.current.copy(fontSize = 12.sp, lineHeight = 17.sp)
+    val artist = meter.measure(track.artist, style, maxLines = 1).size.width
+    return with(LocalDensity.current) {
+        val target = 48.dp.roundToPx()
+        val available = width.roundToPx() - maxOf(artist, target) - 13.dp.roundToPx()
+        available < target || meter.measure(track.album, style, maxLines = 2,
+            constraints = Constraints(maxWidth = available)).hasVisualOverflow
+    }
+}
+
+@Composable
+private fun LocalCardActions(actions: CatalogActions, wide: Boolean) {
+    val state = actions.playback
+    FlowRow(Modifier.fillMaxWidth().padding(top = if (wide) 16.dp else 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+        if (state.showToggle) ContinueButton(actions)
+        if (state.transfer != null) TransferButton(actions, state.transfer)
+    }
+}
+
+@Composable
+private fun TransferButton(actions: CatalogActions, label: String) {
+    TextButton(onClick = actions.controls.claim, enabled = actions.playback.canPlay, contentPadding = PaddingValues(0.dp)) {
+        Text(label, fontSize = 13.sp, lineHeight = 17.sp)
     }
 }
 
@@ -168,8 +246,9 @@ private fun ContinueButton(actions: CatalogActions) {
 private fun <T> Carousel(values: List<T>, key: (T) -> Any, compact: Boolean = false, content: @Composable (T) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val width = if (maxWidth < 560.dp) {
-            (maxWidth * (if (compact) .78f else .8f)).coerceAtLeast(if (compact) 220.dp else 250.dp).coerceAtMost(maxWidth)
-        } else if (compact) 280.dp else 330.dp
+            if (compact) (maxWidth * .78f).coerceAtLeast(220.dp).coerceAtMost(maxWidth)
+            else if (values.size == 1) maxWidth else maxWidth - 18.dp
+        } else if (compact) 280.dp else 348.dp
         val scroll = rememberLazyListState()
         LazyRow(Modifier.fillMaxWidth(), state = scroll, horizontalArrangement = Arrangement.spacedBy(10.dp),
             flingBehavior = rememberSnapFlingBehavior(scroll, SnapPosition.Start)) {
@@ -181,30 +260,17 @@ private fun <T> Carousel(values: List<T>, key: (T) -> Any, compact: Boolean = fa
 @Composable
 private fun RecentCard(track: RemoteTrack, actions: CatalogActions) {
     val current = actions.playback.track == track.id
-    val play = { actions.controls.single(track.id) }
+    val action = actions.songAction(track) { actions.controls.single(track.id) }
     Surface(shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, Line), color = Color.White.copy(alpha = .018f)) {
         val accent = if (current) Modifier.background(
             Brush.horizontalGradient(listOf(Amber.copy(alpha = .13f), Amber.copy(alpha = .035f)))).drawBehind {
                 drawLine(Amber, Offset.Zero, Offset(0f, size.height), strokeWidth = 6.dp.toPx())
             } else Modifier
-        Column(Modifier.fillMaxWidth().then(accent).padding(10.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.size(48.dp).clickable(enabled = actions.playback.canPlay, onClick = play),
-                    contentAlignment = Alignment.Center) {
-                    CatalogArtwork(track.cover, track.title, Modifier.fillMaxSize(), pixels = 128)
-                    Icon(PlayIcon, "Reproducir ${track.title}", tint = Color.White,
-                        modifier = Modifier.background(Color.Black.copy(alpha = .55f), RoundedCornerShape(50)))
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(track.title, fontWeight = FontWeight.Bold, fontSize = 15.sp, lineHeight = 21.sp, maxLines = 2,
-                        overflow = TextOverflow.Ellipsis, color = if (current) Amber else TextColor,
-                        modifier = Modifier.fillMaxWidth().clickable(enabled = actions.playback.canPlay, onClick = play)
-                            .heightIn(min = 44.dp))
-                    TrackLinks(track, CreditLayout.STACKED)
-                }
-            }
-            if (track.durationMs > 0) Text(time(track.durationMs), color = Muted, fontSize = 12.sp,
-                modifier = Modifier.align(Alignment.End).padding(top = 6.dp))
-        }
+        SongRow(track.title, time(track.durationMs).takeIf { track.durationMs > 0 }, current,
+            titleAction = Modifier.clickable(enabled = action.enabled, onClickLabel = action.label, onClick = action.run),
+            modifier = Modifier.then(accent).padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            leading = { TrackPlayCover(track, action.label, action.enabled, current, action.run, action.icon) },
+            credits = { TrackLinks(track) },
+            trailing = { SongOptions(track) })
     }
 }

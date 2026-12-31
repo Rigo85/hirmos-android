@@ -15,6 +15,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,21 +29,47 @@ import org.hirmos.android.network.ArtworkRef
 internal fun DownloadTabs(view: DownloadView, offline: Boolean = false, onChange: (DownloadView) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val tabs = DownloadView.entries.filter { !offline || it != DownloadView.SAVES }
-        val columns = if (maxWidth / LocalDensity.current.fontScale >= 310.dp || offline) tabs.size else 2
+        val density = LocalDensity.current
+        val space = maxWidth / density.fontScale
+        val columns = when {
+            space >= 440.dp || offline && space >= 300.dp -> tabs.size
+            !offline && space >= 275.dp -> 3
+            else -> 2
+        }
+        val style = LocalTextStyle.current.copy(fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        val meter = rememberTextMeasurer(cacheSize = tabs.size)
+        // Preserve the familiar grouping while it fits. At large type give Transfers its own
+        // line, keeping the same four library tabs together without splitting any label.
+        val required = tabs.associateWith { tab ->
+            with(density) {
+                maxOf(48.dp.roundToPx(), meter.measure(tab.label, style, softWrap = false).size.width + 8.dp.roundToPx())
+            }
+        }
+        fun tabWeight(tab: DownloadView, count: Int): Float = when {
+            count < 3 -> 1f
+            tab == DownloadView.SAVES -> 1.75f
+            tab == DownloadView.SONGS -> 1.22f
+            else -> 1f
+        }
+        fun fits(group: List<DownloadView>): Boolean {
+            val weights = group.map { tabWeight(it, group.size) }
+            val unit = constraints.maxWidth / weights.sum()
+            return group.indices.all { unit * weights[it] >= required.getValue(group[it]) }
+        }
+        val normal = tabs.chunked(columns)
+        val pairs = if (offline) tabs.chunked(2) else listOf(tabs.take(1)) + tabs.drop(1).chunked(2)
+        val rows = if (normal.all(::fits)) normal else pairs.flatMap { group ->
+            if (fits(group)) listOf(group) else group.chunked(1)
+        }
         Column {
-            tabs.chunked(columns).forEach { group ->
-                Row {
+            rows.forEach { group ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
                     group.forEach { option ->
                         val selected = view == option
-                        val weight = if (columns == 2) 1f else when (option) {
-                            DownloadView.SAVES -> 1.75f
-                            DownloadView.SONGS -> 1.22f
-                            else -> 1f
-                        }
-                        Column(Modifier.weight(weight).selectable(selected, role = Role.Tab) { onChange(option) }
+                        Column(Modifier.weight(tabWeight(option, group.size)).selectable(selected, role = Role.Tab) { onChange(option) }
                             .heightIn(min = 48.dp), horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Bottom) {
-                            Text(option.label, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                            Text(option.label, style = style, textAlign = TextAlign.Center,
                                 color = if (selected) Amber else Muted)
                             Box(Modifier.padding(top = 8.dp).fillMaxWidth().height(2.dp)
                                 .background(if (selected) Amber else Line))
@@ -54,7 +82,7 @@ internal fun DownloadTabs(view: DownloadView, offline: Boolean = false, onChange
 }
 
 @Composable
-internal fun DownloadScreen(modifier: Modifier, offlineVisit: Boolean) {
+internal fun DownloadScreen(modifier: Modifier, offlineVisit: Boolean, enterLocal: () -> Unit) {
     val actions = LocalDownloads.current ?: return
     val state = actions.state
     val inventory = state.inventory
@@ -63,21 +91,56 @@ internal fun DownloadScreen(modifier: Modifier, offlineVisit: Boolean) {
     }
     var filter by rememberSaveable { mutableStateOf("") }
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
-    var removing by remember { mutableStateOf<LocalSelection?>(null) }
+    var removing by remember(actions.owner) { mutableStateOf<RemovalPlan?>(null) }
+    var picking by remember(actions.owner) { mutableStateOf(false) }
+    var order by rememberSaveable(view, actions.owner) { mutableStateOf(view.orders().first()) }
+    var stage by rememberSaveable(view, actions.owner) { mutableStateOf(DeviceFilter.ALL) }
     val library = remember(inventory) { inventory?.let(::DeviceLibrary) }
-    val rows = remember(library, view, filter) { library?.rows(view, filter).orEmpty() }
+    val rows = remember(library, view, filter, order, stage) {
+        library?.rows(view, filter).orEmpty().arrange(view, order, stage)
+    }
+    val target = removing
+    if (target != null) ConfirmRemoval(target, actions, { removing = null }) {
+        removing = null
+        picking = false
+    }
+    if (picking && library != null && inventory != null) {
+        RemoveSelections(modifier, library, inventory, actions, { picking = false }, { removing = it })
+        return
+    }
     val list = rememberLazyListState()
     val scroll = rememberCoroutineScope()
     Box(modifier, contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 16.dp)) {
             if (state.scheduled) TransferStrip(actions)
+            if (state.preparingList != null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Preparando ${state.preparingList}…", Modifier.weight(1f), fontSize = 14.sp)
+                    TextButton(onClick = actions.controller::cancelSelection) { Text("Cancelar") }
+                }
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
             LazyColumn(Modifier.fillMaxSize(), state = list,
                 contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp)) {
                 item {
                     Eyebrow("EN ESTE DISPOSITIVO")
                     if (inventory != null) {
-                        Text(songCount(inventory.ready) + " · " + shortSize(inventory.bytes), fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp, bottom = 6.dp))
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(songCount(inventory.ready) + " · " + shortSize(inventory.bytes).replace(' ', '\u00a0'),
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).padding(top = 4.dp, bottom = 6.dp))
+                            if (inventory.selections.isNotEmpty()) DeviceTools(view, order, stage, { picking = true }) { key, phase ->
+                                order = key
+                                stage = phase
+                                scroll.launch { list.scrollToItem(0) }
+                            }
+                        }
+                    }
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = enterLocal) { Text("Escuchar sin conexión") }
+                        TextButton(enabled = !state.busy && !state.scheduled, onClick = actions.controller::verify) {
+                            Text("Verificar")
+                        }
                     }
                     if (state.notice != null) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -140,7 +203,7 @@ internal fun DownloadScreen(modifier: Modifier, offlineVisit: Boolean) {
                         val details = view != DownloadView.SONGS && row.tracks.size > 1
                         item(key = "row:" + row.id) {
                             DownloadRow(row, view, actions, if (details) ({ expanded = if (expanded == row.id) null else row.id }) else null,
-                                expanded == row.id, play, remove = { removing = it })
+                                expanded == row.id, play, remove = { removing = inventory.removal(setOf(it.info.key)) })
                         }
                         if (details && expanded == row.id) {
                             items(row.tracks, key = { "track:" + it.ref }) { track ->
@@ -167,35 +230,14 @@ internal fun DownloadScreen(modifier: Modifier, offlineVisit: Boolean) {
             }
         }
     }
-    val target = removing
-    if (target != null && inventory != null) {
-        val personal = target.songs.filter { inventory.memberships[it.ref] == 1 }
-        val freed = personal.filter { it.ready }.sumOf { it.bytes }
-        val shared = target.songs.size - personal.size
-        val summary = if (freed > 0) "Se liberarán unos " + shortSize(freed) + " en este dispositivo."
-            else "Se quitará esta selección del dispositivo."
-        val remaining = when (shared) {
-            0 -> ""
-            1 -> " Se conservará una canción compartida."
-            else -> " Se conservarán " + shared + " canciones compartidas."
-        }
-        AlertDialog(onDismissRequest = { removing = null }, containerColor = SurfaceColor,
-            title = { Text("¿Quitar «" + target.info.title + "»?") },
-            text = { Text(summary + remaining + " Tu biblioteca en el servidor seguirá intacta.") },
-            confirmButton = { TextButton(enabled = state.enabled, onClick = {
-                actions.controller.remove(target.info)
-                removing = null
-            }) { Text("Quitar del dispositivo") } },
-            dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancelar") } })
-    }
 }
 
 @Composable
-private fun DownloadRow(row: LocalRow, view: DownloadView, actions: DownloadActions, expand: (() -> Unit)?, expanded: Boolean,
+internal fun DownloadRow(row: LocalRow, view: DownloadView, actions: DownloadActions, expand: (() -> Unit)?, expanded: Boolean,
     play: ((Int) -> Unit)?, remove: (LocalSelection) -> Unit) {
-    val plan = row.saved
+    val plan = row.saved?.takeIf { view == DownloadView.SAVES }
     val ready = row.tracks.count { it.ready }
-    val complete = row.tracks.isNotEmpty() && ready == row.tracks.size
+    val complete = row.tracks.isNotEmpty() && ready == (row.total ?: row.tracks.size)
     val toggle = if (expanded) "Ocultar canciones" else "Mostrar canciones"
     Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         val art = if (expand == null) Modifier else Modifier.clickable(onClick = expand, onClickLabel = toggle)
@@ -208,25 +250,35 @@ private fun DownloadRow(row: LocalRow, view: DownloadView, actions: DownloadActi
                 DownloadView.ALBUMS -> Modifier.musicLink(MusicEntity.ALBUM, row.reference)
                 DownloadView.ARTISTS -> Modifier.musicLink(MusicEntity.ARTIST, row.reference)
                 DownloadView.SAVES -> Modifier.musicLink(MusicEntity.ALBUM, album)
-                DownloadView.SONGS -> Modifier
+                DownloadView.SONGS, DownloadView.PLAYLISTS -> Modifier
             }
             Text(row.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                modifier = titleLink.heightIn(min = 24.dp).wrapContentHeight())
+                modifier = titleLink.heightIn(min = if (titleLink === Modifier) 24.dp else 48.dp).wrapContentHeight(Alignment.Bottom))
             val song = row.tracks.singleOrNull()?.takeIf {
                 view == DownloadView.SONGS || plan?.info?.key?.startsWith("track:") == true
             }
-            if (song != null) TrackLinks(song)
+            if (song != null) {
+                TrackLinks(song)
+                if (view == DownloadView.SONGS) {
+                    val inventory = actions.state.inventory
+                    val keptBy = remember(inventory, song.ref) { inventory?.keptBy?.get(song.ref) }
+                    if (!keptBy.isNullOrEmpty()) Text("Guardada en " + keptBy.joinToString(", "),
+                        fontSize = 13.sp, color = Muted)
+                }
+            }
             else if (album != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (row.subtitle.isNotBlank()) {
                         val credit = Modifier.musicLink(MusicEntity.ARTIST, plan.info.albumArtistId)
                         Text(row.subtitle, color = Muted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false).then(credit).heightIn(min = 24.dp).wrapContentHeight())
-                        Text(" · ", color = Muted, fontSize = 13.sp)
+                            modifier = Modifier.weight(1f, fill = false).then(credit).heightIn(min = 48.dp).wrapContentHeight(Alignment.Top))
+                        Text(" · ", color = Muted, fontSize = 13.sp, modifier = Modifier.align(Alignment.Top))
                     }
-                    Text("$ready/${row.tracks.size}", color = Muted, fontSize = 13.sp)
+                    Text("$ready/${row.tracks.size}", color = Muted, fontSize = 13.sp, modifier = Modifier.align(Alignment.Top))
                 }
-            } else Text(row.subtitle, color = Muted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            } else if (plan != null && SavePlan.snapshot(plan.info.key))
+                Text("$ready/${row.tracks.size} guardadas", color = Muted, fontSize = 13.sp)
+            else Text(row.subtitle, color = Muted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if (expand != null) IconButton(onClick = expand) {
             Icon(if (expanded) ExpandIcon else DownIcon, toggle, Modifier.size(19.dp), tint = Muted)

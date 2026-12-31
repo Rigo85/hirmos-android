@@ -44,8 +44,8 @@ class OfflineDeliveryTest {
         assertEquals(expected.length(), sent.length())
         expected.keys().forEach { assertEquals(expected.get(it).toString(), sent.get(it).toString()) }
         MockWebServer().use { server ->
-            server.start()
-            val access = AccessRecord(ServerAddress.parse(server.url("/").toString().replace("localhost", "127.0.0.1"), true).origin,
+            server.startLoopback()
+            val access = AccessRecord(ServerAddress.parse(server.loopbackUrl, true).origin,
                 SessionInfo(account, System.currentTimeMillis() + 60_000), "hirmos_session=test; Path=/; HttpOnly")
             server.enqueue(MockResponse.Builder().addHeader("Content-Type", "application/json")
                 .body(fixture.getJSONObject("ack").toString()).build())

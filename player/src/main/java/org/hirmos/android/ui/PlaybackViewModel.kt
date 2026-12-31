@@ -15,8 +15,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.hirmos.android.HirmosApplication
 import org.hirmos.android.online.QueueChoice
+import org.hirmos.android.online.queueBasis
+import org.hirmos.android.online.QueueEdit
+import org.hirmos.android.online.QueueNotice
 import org.hirmos.android.online.PlaybackTap
 import org.hirmos.android.network.SongChoice
+import org.hirmos.android.network.PlaylistSelection
 import org.hirmos.android.playback.PlaybackService
 import org.hirmos.android.playback.toBundle
 import org.hirmos.android.downloads.Inventory
@@ -36,8 +40,21 @@ data class PlaybackUiState(
 class PlaybackViewModel(application: Application) : AndroidViewModel(application) {
     private val mutableState = MutableStateFlow(PlaybackUiState())
     val state = mutableState.asStateFlow()
-    val online = (application as HirmosApplication).onlinePlayback.state
+    private val playback = (application as HirmosApplication).onlinePlayback
+    val online = playback.state
+    internal val queueNotice = playback.queueNotice.asStateFlow()
+    internal fun dismissQueueNotice(notice: QueueNotice) { playback.queueNotice.compareAndSet(notice, null) }
     internal val offline = (application as HirmosApplication).offline
+    internal val level = (application as HirmosApplication).volume.level
+    internal fun setVolume(owner: String, percent: Int, output: org.hirmos.android.online.RemoteTarget? = null,
+        localRevision: Long? = null) {
+        command(PlaybackService.SET_VOLUME, Bundle().apply {
+            putString("profile", owner)
+            putInt("percent", percent)
+            output?.let { putBundle("output", it.toBundle()) }
+            localRevision?.let { putLong("revision", it) }
+        })
+    }
     private var controller: MediaController? = null
     private var connection: ListenableFuture<MediaController>? = null
     private var cleared = false
@@ -137,7 +154,7 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
             else -> Player.REPEAT_MODE_OFF
         }
     }
-    private fun command(name: String, args: Bundle = Bundle.EMPTY) {
+    private fun command(name: String, args: Bundle = Bundle.EMPTY, release: () -> Unit = {}) {
         val target = controller
         if (target == null || !target.isConnected) {
             controller = null
@@ -145,6 +162,7 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
             // Rebind the control channel only. A late connection must never replay an action.
             reconnectWhenBound = name == PlaybackService.CONNECT_ONLINE
             if (reconnectWhenBound) connect()
+            release()
             return
         }
         commandFailure.value = null
@@ -153,8 +171,9 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
                 commandFailure.value = "El reproductor no recibió la orden. Inténtalo de nuevo."
         }
         val future = try { target.sendCustomCommand(SessionCommand(name, Bundle.EMPTY), args) }
-            catch (_: RuntimeException) { rejected(); return }
+            catch (_: RuntimeException) { release(); rejected(); return }
         future.addListener({
+            release()
             if (runCatching { future.get().resultCode }.getOrNull() != SessionResult.RESULT_SUCCESS) rejected()
         }, getApplication<Application>().mainExecutor)
     }
@@ -187,15 +206,47 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         }
         command(action, Bundle().apply { putString("choice", token) })
     }
+    internal fun editLocal(edit: org.hirmos.android.offline.LocalEdit) {
+        val token = offline.offerEdit(edit) ?: return offline.message("Cambió la canción. Revisa la cola.")
+        command(PlaybackService.EDIT_DOWNLOADS_QUEUE, Bundle().apply { putString("choice", token) }) {
+            offline.takeEdit(token)
+        }
+    }
     internal fun requestOnline() = command(PlaybackService.REQUEST_ONLINE)
     internal fun leaveLogin() = command(PlaybackService.CANCEL_RETURN)
     internal fun finishReturn() = command(PlaybackService.FINISH_RETURN)
     internal fun changeProfile() = command(PlaybackService.CHANGE_PROFILE)
     internal fun resetMode() = command(PlaybackService.RESET_MODE)
-    fun onlineSingle(id: String) = command(PlaybackService.SELECT_TRACK, Bundle().apply { putString("trackId", id) })
+    private fun selectOnline(name: String, args: Bundle) {
+        val profile = playback.profile ?: return
+        val state = online.value.snapshot ?: return
+        args.putBundle("selection", state.queueBasis.toBundle(profile))
+        command(name, args)
+    }
+    fun onlineSingle(id: String) = selectOnline(PlaybackService.SELECT_TRACK, Bundle().apply { putString("trackId", id) })
     fun onlineQueueItem(choice: QueueChoice) = command(PlaybackService.SELECT_QUEUE_ITEM, choice.toBundle())
-    fun onlineSongList(choice: SongChoice) = command(PlaybackService.SELECT_LIST, choice.toBundle())
-    fun onlineAlbum(id: String, trackId: String? = null, shuffle: Boolean = false) = command(PlaybackService.SELECT_ALBUM,
+    internal fun onlineQueueEdit(profile: String, edit: QueueEdit) {
+        val token = playback.edits.offer(profile, edit)
+        if (token == null) {
+            playback.queueNotice.value = QueueNotice("Espera a que termine el cambio anterior.", true)
+            return
+        }
+        command(PlaybackService.EDIT_QUEUE, Bundle().apply { putString("ticket", token) }) {
+            playback.edits.discard(token)
+        }
+    }
+    fun onlineSongList(choice: SongChoice) = selectOnline(PlaybackService.SELECT_LIST, choice.toBundle())
+    fun onlinePlaylist(choice: PlaylistSelection) = selectOnline(PlaybackService.SELECT_PLAYLIST, Bundle().apply {
+        putString("playlistId", choice.id)
+        putInt("revision", choice.revision)
+        putString("item", choice.item)
+        putBoolean("shuffle", choice.shuffle)
+    })
+    fun onlineFavorites(id: String?, shuffle: Boolean) = selectOnline(PlaybackService.SELECT_FAVORITES, Bundle().apply {
+        id?.let { putString("trackId", it) }
+        putBoolean("shuffle", shuffle)
+    })
+    fun onlineAlbum(id: String, trackId: String? = null, shuffle: Boolean = false) = selectOnline(PlaybackService.SELECT_ALBUM,
         Bundle().apply {
             putString("albumId", id)
             trackId?.let { putString("trackId", it) }
@@ -215,6 +266,7 @@ class PlaybackViewModel(application: Application) : AndroidViewModel(application
         putString("mode", when (online.value.snapshot?.repeat) { "off" -> "all"; "all" -> "one"; else -> "off" })
     })
     fun keepOnlineQueue() = command(PlaybackService.KEEP_QUEUE)
+    fun appendToOnlineQueue() = command(PlaybackService.APPEND_QUEUE)
     fun confirmOnlineReplacement() = command(PlaybackService.CONFIRM_REPLACE)
     override fun onCleared() {
         cleared = true

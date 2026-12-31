@@ -205,13 +205,20 @@ class ExoOnlineAudio(private val player: ExoPlayer, private val access: AccessRe
         current?.let { source.stream(it)?.selected(prepared != null) }
         player.prepare()
     }
+    override fun acceptsFailure(source: String?): Boolean {
+        val selected = current?.localConfiguration?.uri ?: return false
+        // Each load has a distinct playbackRequest, even consecutive copies of the same song.
+        return player.currentMediaItem?.localConfiguration?.uri == selected &&
+            (source == null || selected.toString() == source)
+    }
     override fun play() = player.play()
     override fun pause() = player.pause()
     override fun clear() {
+        val previous = current
+        current = null
         player.pause()
         player.clearMediaItems()
-        current?.let { source.retire(it); manager.remove(it) }
-        current = null
+        previous?.let { source.retire(it); manager.remove(it) }
     }
     override fun close() {
         manager.removeListener(listener)

@@ -85,6 +85,15 @@ internal class OriginalShelf(
         return Inventory(owner, byId, plans)
     }
 
+    @Synchronized fun availableForQueue(owner: String, expected: List<Original>): Boolean {
+        val actual = rows.all(owner).associateBy { it.ref }
+        return expected.all { row ->
+            row.owner == owner && row.ready && actual[row.ref]?.let {
+                it.ready && it.fileId == row.fileId && matches(it)
+            } == true
+        }
+    }
+
     @Synchronized fun localFile(owner: String, ref: String): File? {
         val row = rows.get(owner, ref)?.takeIf { it.ready } ?: return null
         if (matches(row)) return file(row)
@@ -123,8 +132,10 @@ internal class OriginalShelf(
     }
 
     /** Snapshot and all memberships are committed together. Never drop a previously kept song on refresh. */
-    @Synchronized fun keep(owner: String, plan: SavePlan) {
+    @Synchronized fun keep(owner: String, plan: SavePlan, guard: ((String?) -> Boolean)? = null) {
         db.runInTransaction {
+            val request = if (guard != null) rows.selection(owner, plan.key)?.requestId else null
+            if (guard != null) check(guard(request))
             val before = rows.membersOf(owner, plan.key)
             val refs = plan.songs.mapTo(hashSetOf()) { it.id }
             for (track in plan.songs) {
@@ -144,12 +155,18 @@ internal class OriginalShelf(
             rows.write(Selection(owner, plan.key, plan.title, plan.subtitle, albumArtistId = plan.albumArtistId))
             rows.insert(plan.songs.mapIndexed { i, song -> Member(owner, plan.key, song.id, i) })
             for (previous in before) {
-                if (previous.ref in refs || rows.count(owner, previous.ref) > 0) continue
+                if (previous.ref in refs) continue
+                val key = "track:" + previous.ref
+                // Removing a song from a refreshed snapshot must preserve it even if a
+                // shared album is later deleted. Keep an existing individual request intact.
+                if (SavePlan.snapshot(plan.key)) {
+                    if (rows.selection(owner, key) != null) continue
+                } else if (rows.count(owner, previous.ref) > 0) continue
                 val row = requireNotNull(rows.get(owner, previous.ref))
-                val key = "track:" + row.ref
                 rows.write(Selection(owner, key, row.title, row.artist))
                 rows.insert(listOf(Member(owner, key, row.ref, 0)))
             }
+            if (guard != null) check(guard(request))
         }
     }
 
@@ -169,20 +186,32 @@ internal class OriginalShelf(
     @Synchronized fun pause(owner: String) = rows.pause(owner)
 
     @Synchronized fun remove(plan: Selection) {
+        val current = inventory(plan.owner).removal(setOf(plan.key)) ?: throw SelectionChanged()
+        if (current.selected[plan.key] != plan) throw SelectionChanged()
+        remove(current)
+    }
+
+    @Synchronized fun remove(plan: RemovalPlan, allowed: () -> Boolean = { true }): Inventory {
         val owner = plan.owner
         val removed = mutableListOf<Original>()
         db.runInTransaction {
-            check(rows.selection(owner, plan.key)?.requestId == plan.requestId)
-            val previous = rows.membersOf(owner, plan.key)
-            rows.remove(owner, plan.key)
-            for (member in previous) {
-                if (rows.count(owner, member.ref) > 0) continue
-                val row = requireNotNull(rows.get(owner, member.ref)).copy(state = FileState.REMOVING)
+            val actual = inventory(owner).removal(plan.selected.keys)
+            if (actual == null || actual != plan || actual.inProgress || !allowed()) throw SelectionChanged()
+            if (actual.originals.values.any { it.ready && !matches(it) }) throw SelectionChanged()
+            for (key in actual.selected.keys) rows.remove(owner, key)
+            for (original in actual.released.values) {
+                check(rows.count(owner, original.ref) == 0)
+                val row = original.copy(state = FileState.REMOVING)
                 rows.write(row)
                 removed.add(row)
             }
+            if (!allowed()) throw SelectionChanged()
         }
+        // Failed unlinks leave recoverable REMOVING rows. Never report freed bytes for them.
         removed.forEach(::finishRemoval)
+        return inventory(owner).also { after ->
+            check(plan.complete(after) && removed.all { !file(it).exists() && rows.get(owner, it.ref) == null })
+        }
     }
 
     private fun finishRemoval(row: Original) {

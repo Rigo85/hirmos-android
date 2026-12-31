@@ -82,6 +82,36 @@ internal class ListeningStore(internal val db: OfflineLedger) {
         reports.value = ReportStatus(owner, rows.pending(owner) + waiting.values.count { it.owner == owner }, rows.held(owner),
             warning ?: if (owner in overflow) "Faltó espacio para registrar algunas escuchas." else null)
     }
+    private fun writeOrder(owner: String, order: LocalOrder) {
+        rows.clearQueue(owner)
+        val positions = order.base.withIndex().associate { it.value to it.index }
+        rows.insert(order.ids.mapIndexed { i, id -> QueueEntry(owner, i, id, positions.getValue(id)) })
+    }
+
+    /** Serialize with ordinary samples. Failed edits are not staged for a surprise later retry. */
+    suspend fun commitOrder(cursor: LocalCursor, layout: LocalOrder): Boolean = withContext(io) {
+        val owner = cursor.owner
+        persist(owner)
+        if (owner in pendingOrder || owner in pendingPoints) return@withContext false
+        try {
+            db.runInTransaction(java.util.concurrent.Callable {
+                val point = rows.cursor(owner)
+                if (point == null || point.current != cursor.current || point.executionId != cursor.execution)
+                    return@Callable false
+                writeOrder(owner, layout)
+                rows.write(point.copy(shuffled = layout.shuffled))
+                true
+            })
+        } catch (_: Exception) { false }
+    }
+
+    // Playback can advance during IO. Keep the newer execution, reverting only the rejected edit.
+    suspend fun restoreOrder(owner: String, layout: LocalOrder) = withContext(io) {
+        pendingOrder[owner] = layout
+        (pendingPoints[owner] ?: rows.cursor(owner))?.let { pendingPoints[owner] = it.copy(shuffled = layout.shuffled) }
+        persist(owner)
+    }
+
     private fun persist(owner: String) {
         try {
             val staged = waiting.values.filter { it.owner == owner }
@@ -89,11 +119,7 @@ internal class ListeningStore(internal val db: OfflineLedger) {
             val order = pendingOrder[owner]
             if (staged.isNotEmpty() || point != null || order != null) {
                 db.runInTransaction {
-                    if (order != null) {
-                        rows.clearQueue(owner)
-                        val positions = order.base.withIndex().associate { it.value to it.index }
-                        rows.insert(order.ids.mapIndexed { i, id -> QueueEntry(owner, i, id, positions.getValue(id)) })
-                    }
+                    if (order != null) writeOrder(owner, order)
                     if (point != null) rows.write(point)
                     if (staged.isNotEmpty()) rows.save(staged)
                 }

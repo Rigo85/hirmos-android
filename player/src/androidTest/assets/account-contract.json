@@ -1,0 +1,35 @@
+{
+  "sessions": {
+    "sessions": [
+      {
+        "id": "b21d3433-2496-4b7d-8205-50ff25ebdcb4",
+        "current": true,
+        "userAgent": "Hirmos-Android",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "lastSeenAt": "2026-01-01T00:01:20Z",
+        "expiresAt": "2026-01-31T00:00:00Z"
+      },
+      {
+        "id": "fa444ec3-0273-4118-8cab-8b139e2b9b8c",
+        "current": false,
+        "userAgent": "Mozilla/5.0 (X11; Linux) Firefox/100.0",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "lastSeenAt": "2026-01-01T00:01:05Z",
+        "expiresAt": "2026-01-31T00:00:00Z"
+      }
+    ],
+    "hasMore": true
+  },
+  "status": {
+    "connected": true,
+    "username": "example-listener",
+    "enabledAt": "2026-01-01T00:00:00Z",
+    "suspended": false,
+    "pending": 2,
+    "sent": 19,
+    "held": 3,
+    "oldestPendingAt": "2026-01-01T00:01:00Z",
+    "uncertain": 1,
+    "lastError": "delivery_uncertain"
+  }
+}

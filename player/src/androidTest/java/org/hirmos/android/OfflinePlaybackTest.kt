@@ -157,6 +157,71 @@ class OfflinePlaybackTest {
         assertTrue(reports.sumOf { it.heardMs } in 1900..8500)
     }
 
+    @Test fun upcomingEditsPreserveMedia3CursorExecutionHistoryAndOriginals() = lab {
+        play(1)
+        await { isPlaying && currentPosition > 200 }
+        val start = pauseAndCheckpoint()
+        val references = rows.map { it.id }
+        suspend fun edit(change: LocalChange): SavedQueue {
+            withContext(Dispatchers.Main) {
+                val cursor = requireNotNull(view.state.value.cursor(player.currentMediaItemIndex))
+                val key = requireNotNull(view.offerEdit(LocalEdit(cursor, change)))
+                local.edit(requireNotNull(view.takeEdit(key)))
+                assertNull(view.takeEdit(key))
+                assertFalse(view.state.value.savingOrder)
+                assertNull(view.state.value.message)
+            }
+            val result = ledger.restore(owner)
+            assertEquals(start.current, result.current)
+            assertEquals(view.state.value.queue.map { it.ref }, result.order.ids)
+            main {
+                assertEquals(1, currentMediaItemIndex)
+                assertEquals(start.current!!.positionMs, currentPosition)
+                assertEquals(result.order.ids, List(mediaItemCount) { getMediaItemAt(it).mediaId })
+                assertFalse(playWhenReady)
+            }
+            return result
+        }
+        val moved = edit(LocalChange.Move(setOf(references[3]), references[2]))
+        assertEquals(listOf(references[0], references[1], references[3], references[2]), moved.order.ids)
+        assertEquals(3, edit(LocalChange.Remove(setOf(references[3]))).order.ids.size)
+        assertEquals(references.take(2), edit(LocalChange.Clear).order.ids)
+        assertEquals(references, edit(LocalChange.Add(references.drop(2))).order.ids)
+        assertEquals(4, withContext(Dispatchers.IO) { shelf.inventory(owner).ready })
+    }
+
+    @Test fun staleOrderEditAfterNextCannotRemoveTheNewCurrentItem() = lab {
+        play()
+        await { isPlaying }
+        pauseAndCheckpoint()
+        withContext(Dispatchers.Main) {
+            val captured = LocalEdit(view.state.value.cursor(0)!!, LocalChange.Clear)
+            val token = requireNotNull(view.offerEdit(captured))
+            player.seekTo(1, 0L)
+            assertNull(view.takeEdit(token))
+            local.edit(captured)
+            assertEquals(4, player.mediaItemCount)
+            assertEquals(rows[1].id, player.currentMediaItem!!.mediaId)
+        }
+        assertEquals(4, ledger.restore(owner).order.ids.size)
+    }
+
+    @Test fun failedSqlEditLeavesRecoverableOrderAndDoesNotRetryItOnCheckpoint() = lab {
+        play()
+        await { isPlaying }
+        val before = pauseAndCheckpoint()
+        ledger.db.openHelper.writableDatabase.execSQL(
+            "CREATE TRIGGER fail_order BEFORE INSERT ON queue_entries BEGIN SELECT RAISE(ABORT,'synthetic'); END")
+        withContext(Dispatchers.Main) {
+            local.edit(LocalEdit(view.state.value.cursor(0)!!, LocalChange.Clear))
+            assertEquals(4, player.mediaItemCount)
+            assertNotNull(view.state.value.message)
+        }
+        ledger.db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_order")
+        main { local.checkpoint() }
+        assertEquals(before, ledger.restore(owner))
+    }
+
     @Test fun shuffleKeepsExecutionPositionAndHistoryThroughManualAndNaturalAdvance() = lab {
         play()
         await { isPlaying && currentPosition > 500 }

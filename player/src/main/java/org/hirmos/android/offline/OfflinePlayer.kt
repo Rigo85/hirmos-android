@@ -86,7 +86,8 @@ internal class OfflinePlayer(
         engine.addListener(this)
         if (usable.isNotEmpty()) replace(usable, kept, index.coerceAtLeast(0), old?.takeIf { index >= 0 })
         val message = if (usable.size != saved.order.ids.size) "Hay canciones de la cola que ya no están guardadas." else null
-        view.show(LocalView(LocalPhase.LOCAL, inventory, queue, message, entry, order.shuffled))
+        view.show(LocalView(LocalPhase.LOCAL, inventory, queue, message, entry, order.shuffled, baseOrder = order.base,
+            executionId = clock.execution?.id))
     }
 
     private fun available(choice: OfflineSession.Choice): Map<String, Original>? {
@@ -96,9 +97,9 @@ internal class OfflinePlayer(
             (choice.revision != null && choice.revision != current.revision) || choice.ids.size !in 1..5000 ||
             (choice.start != null && choice.start !in choice.ids.indices) || choice.ids.toSet().size != choice.ids.size)
             return null
-        if (choice.ids.any { ref ->
+        if (choice.entry?.matches(inventory, choice.ids) == false || choice.ids.any { ref ->
             val row = inventory.songs[ref]
-            row == null || row.owner != owner || !row.ready || choice.entry?.contains(row) == false
+            row == null || row.owner != owner || !row.ready
         }) {
             view.message("Alguna canción ya no está guardada. Revisa las descargas.")
             return null
@@ -106,16 +107,18 @@ internal class OfflinePlayer(
         return inventory.songs
     }
 
-    private fun publish() {
+    private fun publish(clearEntry: Boolean = false) {
         val current = view.state.value
-        view.show(current.copy(queue = queue, shuffled = order.shuffled, revision = current.revision + 1, message = null))
+        view.show(current.copy(queue = queue, shuffled = order.shuffled, baseOrder = order.base,
+            revision = current.revision + 1, message = null, executionId = clock.execution?.id,
+            entry = current.entry.takeUnless { clearEntry }, savingOrder = false))
     }
 
     fun play(choice: OfflineSession.Choice) {
         val songs = available(choice) ?: return
         val next = LocalOrder.start(choice.ids, choice.start, choice.shuffled)
         replace(next.ids.map(songs::getValue), next, if (next.shuffled) 0 else choice.start ?: 0, null)
-        publish()
+        publish(clearEntry = choice.entry == null)
         engine.play()
     }
 
@@ -138,6 +141,67 @@ internal class OfflinePlayer(
         order = next
         checkpoint(newOrder = order)
         publish()
+    }
+
+    private fun stillPlaying(cursor: LocalCursor) = !closed && cursor.owner == owner &&
+        view.state.value.cursor(engine.currentMediaItemIndex) == cursor &&
+        clock.execution?.id == cursor.execution && engine.currentMediaItem?.mediaId == cursor.current
+
+    suspend fun edit(edit: LocalEdit) {
+        val cursor = edit.cursor
+        val original = order
+        val next = original.edited(cursor, edit.change)
+        val shown = view.state.value
+        val inventory = shown.inventory ?: return
+        val stale = "La cola o la canción cambió. Revisa las siguientes."
+        if (next == null || !stillPlaying(cursor) || shown.savingOrder) { view.message(stale); return }
+        val rows = next.ids.mapNotNull(inventory.songs::get)
+        view.show(shown.copy(savingOrder = true, message = null))
+        try {
+            if (rows.size != next.ids.size || !withContext(Dispatchers.IO) { shelf.availableForQueue(owner, rows) }) {
+                view.message("Hay canciones que ya no están guardadas. Revisa las descargas.")
+                return
+            }
+            if (!stillPlaying(cursor)) { view.message(stale); return }
+            val first = cursor.index + 1
+            val existing = items.associateBy { it.mediaId }
+            val tail = rows.drop(first).map { existing[it.ref] ?: resolver.item(it) }
+            checkpoint()
+            withContext(NonCancellable) {
+                if (!ledger.commitOrder(cursor, next)) {
+                    view.message(if (!stillPlaying(cursor)) stale else "No se guardó la cola. Revisa el espacio disponible.")
+                    return@withContext
+                }
+                if (!stillPlaying(cursor)) {
+                    ledger.restoreOrder(owner, original)
+                    if (!closed) view.message(stale)
+                    return@withContext
+                }
+                val position = engine.currentPosition
+                try {
+                    engine.replaceMediaItems(first, items.size, tail)
+                    check(stillPlaying(cursor) && engine.currentPosition >= position - 100)
+                } catch (_: Exception) {
+                    if (stillPlaying(cursor)) runCatching {
+                        engine.replaceMediaItems(first, engine.mediaItemCount, items.drop(first))
+                    }
+                    ledger.restoreOrder(owner, original)
+                    view.message("No se pudo aplicar el cambio. Revisa la cola.")
+                    return@withContext
+                }
+                queue = rows
+                items = items.take(first) + tail
+                order = next
+                failed.retainAll(next.ids.toSet())
+                publish(clearEntry = true)
+                checkpoint()
+            }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { view.message("No se guardó la cola. Revisa las descargas.") }
+        finally {
+            val latest = view.state.value
+            if (!closed && latest.savingOrder) view.show(latest.copy(savingOrder = false))
+        }
     }
 
     private fun replace(rows: List<Original>, layout: LocalOrder, index: Int, saved: Checkpoint?) {
@@ -188,7 +252,11 @@ internal class OfflinePlayer(
         if (oldPosition.mediaItem?.mediaId == clock.execution?.ref) record(oldPosition.positionMs, false)
         val transition = next != clock.execution?.ref || reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
             ended && reason == Player.DISCONTINUITY_REASON_SEEK
-        if (transition) clock.select(Execution(next)) else clock.resetPosition()
+        if (transition) {
+            clock.select(Execution(next))
+            val shown = view.state.value
+            if (shown.phase == LocalPhase.LOCAL) view.show(shown.copy(executionId = clock.execution?.id))
+        } else clock.resetPosition()
         ended = false
         record(newPosition.positionMs, engine.isPlaying)
     }

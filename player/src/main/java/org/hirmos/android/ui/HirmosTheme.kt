@@ -67,6 +67,16 @@ internal fun AlbumArtwork(modifier: Modifier = Modifier) {
     }
 }
 
+private val heartShape: PathBuilder.() -> Unit = {
+    moveTo(12f, 20.6f)
+    curveTo(9.2f, 18f, 2.3f, 13.5f, 2.3f, 8.5f)
+    curveTo(2.3f, 3.3f, 8.7f, 1.4f, 12f, 5.9f)
+    curveTo(15.3f, 1.4f, 21.7f, 3.3f, 21.7f, 8.5f)
+    curveTo(21.7f, 13.5f, 14.8f, 18f, 12f, 20.6f)
+    close()
+}
+internal val HeartIcon = outline("Heart", heartShape)
+internal val FavoriteIcon = solid("Favorite", heartShape)
 internal val PlayIcon = solid("Play") { moveTo(8f, 5f); lineTo(19f, 12f); lineTo(8f, 19f); close() }
 internal val PauseIcon = solid("Pause") {
     moveTo(6f, 5f); lineTo(10f, 5f); lineTo(10f, 19f); lineTo(6f, 19f); close()
@@ -94,8 +104,8 @@ internal val QueueIcon = outline("Queue") {
 internal val DownIcon = outline("Collapse") { moveTo(6f, 9f); lineTo(12f, 15f); lineTo(18f, 9f) }
 internal val CloseIcon = outline("Close") { moveTo(6f, 6f); lineTo(18f, 18f); moveTo(18f, 6f); lineTo(6f, 18f) }
 internal val MoreIcon = solid("More") {
-    for (x in listOf(5f, 12f, 19f)) {
-        moveTo(x - 1.5f, 12f); arcToRelative(1.5f, 1.5f, 0f, true, true, 3f, 0f)
+    for (y in listOf(5f, 12f, 19f)) {
+        moveTo(10.5f, y); arcToRelative(1.5f, 1.5f, 0f, true, true, 3f, 0f)
         arcToRelative(1.5f, 1.5f, 0f, true, true, -3f, 0f); close()
     }
 }

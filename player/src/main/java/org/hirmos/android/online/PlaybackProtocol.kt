@@ -9,15 +9,22 @@ data class PlaybackAnchor(val item: String?, val instance: String?, val epoch: L
     fun json() = JSONObject().put("currentQueueItemId", item ?: JSONObject.NULL)
         .put("playbackInstanceId", instance ?: JSONObject.NULL).put("leaseEpoch", epoch).put("attempt", attempt)
 }
-data class QueueEntry(val id: String, val track: String)
+data class QueueEntry(val id: String, val track: String, val playlistItem: String? = null, val priority: Boolean = false)
+data class QueueUndo(val id: String, val expiresAt: Long)
+data class AudioNotice(val id: String, val track: String, val code: String, val phase: String,
+    val outcome: String, val occurredAt: Long?, val positionMs: Long, val retryAfterMs: Long)
 data class PlaybackSnapshot(
     val session: String, val revision: Long, val queueRevision: Long, val queue: List<QueueEntry>,
     val anchor: PlaybackAnchor, val track: String?, val status: String, val phase: String,
     val position: Long, val owner: String?, val expiresAt: Long?, val repeat: String,
     val manuallyEdited: Boolean, val failureCode: String?, val retryAt: Long?,
-    val observedAt: Long? = null,
+    val observedAt: Long? = null, val pastCount: Int = 0, val undo: QueueUndo? = null,
+    val failures: List<AudioNotice> = emptyList(), val activeFailureId: String? = null,
+    val recoveryDeadline: Long? = null,
 ) {
     val index get() = queue.indexOfFirst { it.id == anchor.item }
+    val upcomingStart get() = if (anchor.item == null) pastCount else index + 1
+    val prepared get() = if (anchor.item == null && track == null) queue.getOrNull(pastCount) else null
 }
 
 /** Captured at the tap. An occurrence, not a track, identifies a row in a live queue. */
@@ -47,28 +54,44 @@ class SnapshotReducer {
         val queue = if (rows == null) old!!.queue else {
             require(rows.length() <= 5000)
             List(rows.length()) { i -> rows.getJSONObject(i).let {
-                QueueEntry(uuid(it.getString("id")), it.getString("trackRef").also { ref -> require(ref.length in 1..2048) })
+                QueueEntry(uuid(it.getString("id")), it.getString("trackRef").also { ref -> require(ref.length in 1..2048) },
+                    nullableId(it, "playlistItemId"), it.optBoolean("priority", false))
             } }.also { require(it.map(QueueEntry::id).distinct().size == it.size) }
         }
         val anchor = PlaybackAnchor(nullableId(json, "currentQueueItemId"), nullableId(json, "playbackInstanceId"),
             json.getLong("leaseEpoch").also { require(it >= 0) }, json.optInt("attempt", 0).also { require(it >= 0) })
         val track = nullableText(json, "currentTrackRef")
         require(anchor.item == null || queue.any { it.id == anchor.item && it.track == track })
+        val pastCount = json.optInt("queuePastCount", 0).also { require(it in 0..queue.size) }
+        val undo = json.optJSONObject("queueUndo")?.let {
+            QueueUndo(uuid(it.getString("id")), Instant.parse(it.getString("expiresAt")).toEpochMilli())
+        }
         val status = json.getString("status").also { require(it in setOf("paused", "playing", "stopped")) }
         val phase = json.getString("renderPhase").also { require(it in setOf("unknown", "loading", "buffering", "playing", "paused", "awaiting_interaction", "error", "blocked")) }
         val repeat = json.getString("repeatMode").also { require(it in setOf("off", "all", "one")) }
-        val failures = json.optJSONArray("failures")
-        val active = nullableText(json, "activeFailureId")
-        val failure = (0 until (failures?.length() ?: 0)).map { failures!!.getJSONObject(it) }
-            .lastOrNull { it.optString("id") == active }
-        val retryAt = failure?.optLong("retryAfterMs", 0)?.takeIf { it > 0 }?.let {
-            Instant.parse(failure.getString("occurredAt")).toEpochMilli() + it
-        }
+        val previous = old?.takeIf { it.session == session }
+        val notices = json.optJSONArray("failures")?.let { rows ->
+            (maxOf(0, rows.length() - 10) until rows.length()).mapNotNull { i ->
+                val row = rows.optJSONObject(i) ?: return@mapNotNull null
+                val id = nullableText(row, "id") ?: return@mapNotNull null
+                AudioNotice(id, row.optString("trackRef"), row.optString("code"), row.optString("phase"),
+                    row.optString("outcome"), nullableText(row, "occurredAt")?.let { Instant.parse(it).toEpochMilli() },
+                    row.optLong("positionMs").coerceIn(0, 86_400_000), row.optLong("retryAfterMs").coerceIn(0, 86_400_000))
+            }
+        } ?: previous?.failures.orEmpty()
+        val active = if (json.has("activeFailureId")) nullableText(json, "activeFailureId")
+            else previous?.takeIf { it.anchor == anchor && phase in setOf("blocked", "error") }?.activeFailureId
+        val failure = notices.lastOrNull { it.id == active }
+        val retryAt = failure?.retryAfterMs?.takeIf { it > 0 }?.let { wait -> failure.occurredAt?.plus(wait) }
+        val deadline = if (json.has("recoveryDeadline"))
+            nullableText(json, "recoveryDeadline")?.let { Instant.parse(it).toEpochMilli() }
+        else previous?.recoveryDeadline
         return PlaybackSnapshot(session, revision, qr, queue, anchor, track, status, phase,
             json.getLong("positionMs").also { require(it in 0..86_400_000) }, nullableId(json, "activeDeviceId"),
             nullableText(json, "leaseExpiresAt")?.let { Instant.parse(it).toEpochMilli() }, repeat,
-            json.optBoolean("queueManuallyEdited", false), failure?.optString("code"), retryAt,
-            nullableText(json, "positionObservedAt")?.let { Instant.parse(it).toEpochMilli() }).also { value = it }
+            json.optBoolean("queueManuallyEdited", false), failure?.code, retryAt,
+            nullableText(json, "positionObservedAt")?.let { Instant.parse(it).toEpochMilli() },
+            pastCount, undo, notices, active, deadline).also { value = it }
     }
     private fun nullableId(json: JSONObject, key: String) = nullableText(json, key)?.let(::uuid)
     private fun nullableText(json: JSONObject, key: String) = if (json.isNull(key)) null else json.getString(key)
@@ -80,13 +103,20 @@ data class PlaybackCommand(val event: String, val body: String) {
     companion object {
         fun selectItem(snapshot: PlaybackSnapshot, choice: QueueChoice): PlaybackCommand {
             require(choice.matches(snapshot))
-            return create("queue-edit", snapshot) {
-                put("expectedQueueRevision", choice.queueRevision)
-                put("currentQueueItemId", choice.current ?: JSONObject.NULL)
-                put("playbackInstanceId", choice.instance ?: JSONObject.NULL)
-                put("expectedStatus", choice.status)
-                put("operation", JSONObject().put("action", "select").put("itemId", choice.item))
-            }
+            return queueCommand(snapshot, JSONObject().put("action", "select").put("itemId", choice.item))
+        }
+
+        internal fun edit(snapshot: PlaybackSnapshot, edit: QueueEdit): PlaybackCommand {
+            require(edit.matches(snapshot))
+            return queueCommand(snapshot, edit.operation.json())
+        }
+
+        private fun queueCommand(snapshot: PlaybackSnapshot, operation: JSONObject) = create("queue-edit", snapshot) {
+            put("expectedQueueRevision", snapshot.queueRevision)
+            put("currentQueueItemId", snapshot.anchor.item ?: JSONObject.NULL)
+            put("playbackInstanceId", snapshot.anchor.instance ?: JSONObject.NULL)
+            put("expectedStatus", snapshot.status)
+            put("operation", operation)
         }
 
         fun ended(snapshot: PlaybackSnapshot, positionMs: Long) = create("control", snapshot) {

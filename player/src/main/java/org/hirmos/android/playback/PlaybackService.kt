@@ -109,6 +109,10 @@ class PlaybackService : MediaSessionService() {
                     Log.e(TAG, "playback_failed code=${error.errorCodeName}")
                     val response = generateSequence(error.cause) { it.cause }
                         .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+                    if (player.playerError !== error) return
+                    val failedUri = generateSequence(error.cause) { it.cause }
+                        .filterIsInstance<androidx.media3.datasource.HttpDataSource.HttpDataSourceException>()
+                        .firstOrNull()?.dataSpec?.uri?.toString()
                     coordinator?.audioFailed(when {
                         response?.responseCode in setOf(401, 403) -> "authentication"
                         response?.responseCode == 404 -> "not_found"
@@ -117,7 +121,7 @@ class PlaybackService : MediaSessionService() {
                         error.errorCode in 4000..4999 -> "unsupported"
                         else -> "service_unavailable"
                     }, response?.headerFields?.entries?.firstOrNull { it.key.equals("Retry-After", true) }
-                        ?.value?.firstOrNull()?.let { HirmosHttp.retryAfter(it) } ?: 0)
+                        ?.value?.firstOrNull()?.let { HirmosHttp.retryAfter(it) } ?: 0, source = failedUri)
                 }
             })
         }
@@ -159,6 +163,7 @@ class PlaybackService : MediaSessionService() {
                     app.stopReports()
                     connecting?.cancel(); selectionRequest?.cancel(); coordinator?.close(); coordinator = null
                     metrics = null; installedAccess = null; player.pause(); player.clearMediaItems()
+                    player.volume = app.volume.bind(null)
                     app.onlinePlayback.mutable.value = OnlinePlaybackState(active = true, message = "Renueva el acceso online para continuar.")
                     facade.refresh()
                 } else if (installedAccess?.cookie != access.cookie || installedAccess?.server != access.server) connectOnline(access)
@@ -207,7 +212,21 @@ class PlaybackService : MediaSessionService() {
                     when (customCommand.customAction) {
                         OPEN_DOWNLOADS, REQUEST_ONLINE, CANCEL_RETURN, FINISH_RETURN, CHANGE_PROFILE, RESET_MODE ->
                             switch(action, args)
+                        SET_VOLUME -> if (!setEngineVolume(args)) {
+                            future.set(SessionResult(SessionError.ERROR_INVALID_STATE))
+                            return@launch
+                        }
                         PLAY_DOWNLOADS -> app.offline.take(args.getString("choice"))?.let { local?.play(it) }
+                        EDIT_DOWNLOADS_QUEUE -> {
+                            val edit = app.offline.takeEdit(args.getString("choice"))
+                            val engine = local
+                            if (edit == null || engine == null) app.offline.message("Cambió la cola. Revisa las siguientes.")
+                            else {
+                                changingMode = true
+                                try { engine.edit(edit) }
+                                finally { changingMode = false; facade.refresh() }
+                            }
+                        }
                         SHUFFLE_DOWNLOADS -> app.offline.take(args.getString("choice"))?.let { local?.shuffle(it) }
                         CONNECT_ONLINE -> {
                             val automatic = args.getBoolean("restoreControl")
@@ -229,7 +248,26 @@ class PlaybackService : MediaSessionService() {
                             }
                             facade.refresh()
                         }
-                        SELECT_TRACK, SELECT_QUEUE_ITEM, SELECT_LIST, SELECT_ALBUM -> prepareSelection(customCommand.customAction, args)
+                        SELECT_TRACK, SELECT_QUEUE_ITEM, SELECT_LIST, SELECT_ALBUM, SELECT_FAVORITES, SELECT_PLAYLIST ->
+                            prepareSelection(customCommand.customAction, args)
+                        EDIT_QUEUE, APPEND_QUEUE -> {
+                            val access = app.online.authenticatedAccess.value
+                            val target = coordinator
+                            if (access == null || installedAccess !== access || !onlineRequested ||
+                                target == null || !app.hasNetwork() || !target.connected) {
+                                future.set(SessionResult(SessionError.ERROR_INVALID_STATE))
+                                return@launch
+                            }
+                            if (action == APPEND_QUEUE) target.appendInstead()
+                            else {
+                                val edit = app.onlinePlayback.edits.take(args.getString("ticket"), access.ownerKey())
+                                if (edit == null || selectionRequest?.isActive == true) {
+                                    future.set(SessionResult(SessionError.ERROR_INVALID_STATE))
+                                    return@launch
+                                }
+                                target.editQueue(edit)
+                            }
+                        }
                         ONLINE_CONTROL, ONLINE_CLAIM -> {
                             val target = coordinator
                             val tap = args.playbackTap()
@@ -283,9 +321,27 @@ class PlaybackService : MediaSessionService() {
             }, mainExecutor)
     }
 
+    private fun setEngineVolume(args: Bundle): Boolean {
+        val owner = args.getString("profile") ?: return false
+        if (onlineRequested) {
+            val access = installedAccess ?: return false
+            val online = coordinator ?: return false
+            val state = online.snapshot ?: return false
+            if (app.online.authenticatedAccess.value !== access || access.ownerKey() != owner || !online.owns(state) ||
+                state.track == null || args.getBundle("output")?.remoteTarget() != RemoteTarget(state.session, state.anchor)) return false
+        } else {
+            val view = app.offline.state.value
+            if (view.phase != LocalPhase.LOCAL || local == null || view.inventory?.owner != owner ||
+                args.containsKey("output") || args.getLong("revision", -1) != view.revision) return false
+        }
+        player.volume = app.volume.set(owner, args.getInt("percent", -1)) ?: return false
+        facade.refresh()
+        return true
+    }
+
     private fun allowed(action: String) = when (app.offline.state.value.phase) {
         LocalPhase.STANDARD -> action == OPEN_DOWNLOADS || action !in LOCAL_COMMANDS
-        LocalPhase.LOCAL -> action == PLAY_DOWNLOADS || action == SHUFFLE_DOWNLOADS || action == REQUEST_ONLINE
+        LocalPhase.LOCAL -> action == EDIT_DOWNLOADS_QUEUE || action == SET_VOLUME || action == PLAY_DOWNLOADS || action == SHUFFLE_DOWNLOADS || action == REQUEST_ONLINE
         LocalPhase.RETURNING -> action == CANCEL_RETURN || action == FINISH_RETURN || action == CHANGE_PROFILE
         LocalPhase.UNAVAILABLE -> action == RESET_MODE
         else -> false
@@ -296,6 +352,10 @@ class PlaybackService : MediaSessionService() {
         try {
             when (action) {
                 OPEN_DOWNLOADS -> {
+                    if (app.downloads.state.value.removing) {
+                        showOnlineMessage("Espera a que termine la limpieza de descargas.")
+                        return
+                    }
                     val state = app.online.state.value
                     val account = state.account ?: return
                     val owner = ownerKey(state.server, account.id)
@@ -400,6 +460,7 @@ class PlaybackService : MediaSessionService() {
         onlineRequested = false
         app.onlinePlayback.mutable.value = OnlinePlaybackState()
         check(app.online.park()?.ownerKey() == owner)
+        player.volume = app.volume.bind(owner)
         app.downloads.quiesce()
         val offline = OfflinePlayer(owner, player, mediaSource.originals, app.downloads.shelf, app.ledger, app.offline) {
             resources.openRawResource(R.raw.hirmos_cover).use { it.readBytes() }
@@ -424,15 +485,30 @@ class PlaybackService : MediaSessionService() {
     private fun prepareSelection(action: String, args: Bundle) {
         val access = app.online.authenticatedAccess.value ?: error("No authenticated access")
         val target = coordinator
-        selectionRequest?.cancel()
         if (target?.connected != true || !onlineRequested || installedAccess?.cookie != access.cookie ||
             installedAccess?.server != access.server) {
             showOnlineMessage("Reconecta el reproductor antes de elegir una canción.")
             return
         }
+        val basis = target.snapshot?.queueBasis ?: return
+        val cursor = args.getBundle("selection")
+        if (cursor != null && !cursor.sameSelection(access.ownerKey(), basis)) {
+            showOnlineMessage("La reproducción cambió. Revisa la pista antes de elegirla.")
+            return
+        }
         val choice = if (action == SELECT_QUEUE_ITEM) args.queueChoice() else null
         val song = if (action == SELECT_LIST) args.songChoice() else null
         val single = if (action == SELECT_TRACK) requireNotNull(args.getString("trackId")) else null
+        // A second tap racing the first ACK must never restart the new occurrence.
+        // Pauses and resumes arrive separately as guarded controls, before any album lookup.
+        val requested = song?.id ?: args.getString("trackId") ?: args.getString("item")?.let { item ->
+            (app.online.state.value.detail as? Detail.Playlist)?.page?.entries?.find { it.id == item }?.track?.id
+        }
+        fun alreadyCurrent() = requested != null && target.snapshot?.let {
+            it.status != "stopped" && it.track == requested
+        } == true
+        if (alreadyCurrent()) return
+        selectionRequest?.cancel()
         selectionRequest = serviceScope.launch {
             try {
                 val album = if (action != SELECT_ALBUM) null else {
@@ -445,6 +521,24 @@ class PlaybackService : MediaSessionService() {
                 when {
                     !target.connected -> showOnlineMessage("Vuelve a conectar antes de elegir una canción.")
                     choice != null -> target.selectQueueItem(choice)
+                    alreadyCurrent() -> return@launch
+                    target.snapshot?.queueBasis != basis ->
+                        showOnlineMessage("La reproducción cambió. Vuelve a elegir la canción.")
+                    action == SELECT_PLAYLIST -> {
+                        val selected = PlaylistSelection(requireNotNull(args.getString("playlistId")),
+                            args.getInt("revision", -1), args.getString("item"), args.getBoolean("shuffle"))
+                        val page = (app.online.state.value.detail as? Detail.Playlist)?.page
+                        if (page == null || !selected.matches(page))
+                            showOnlineMessage("La playlist cambió. Vuelve a elegir la canción.")
+                        else target.selectContext(selected)
+                    }
+                    action == SELECT_FAVORITES -> {
+                        val id = args.getString("trackId")
+                        val page = app.online.state.value.favorites
+                        if (page == null || (id != null && page.tracks.none { it.id == id }))
+                            showOnlineMessage("Favoritos cambió. Vuelve a elegir la canción.")
+                        else target.selectContext(FavoriteSelection(args.getBoolean("shuffle"), id))
+                    }
                     single != null -> target.selectTrack(single)
                     song != null -> {
                         val selection = song.resolve(app.online.state.value.detail)
@@ -505,6 +599,7 @@ class PlaybackService : MediaSessionService() {
         local?.close(); local = null
         coordinator?.close(); serviceScope.cancel(); mediaSource.close()
         handler.removeCallbacksAndMessages(null)
+        app.volume.bind(null)
         restored.cancel(false)
         session?.release()
         facade.release()
@@ -517,6 +612,7 @@ class PlaybackService : MediaSessionService() {
     private fun connectOnline(access: AccessRecord) {
         connecting?.cancel(); selectionRequest?.cancel(); coordinator?.close(); coordinator = null
         metrics = null; player.pause(); player.clearMediaItems(); installedAccess = access
+        player.volume = app.volume.bind(access.ownerKey())
         player.setWakeMode(C.WAKE_MODE_NETWORK)
         player.repeatMode = Player.REPEAT_MODE_OFF
         app.reportOnline()
@@ -554,24 +650,31 @@ class PlaybackService : MediaSessionService() {
         const val CONNECT_ONLINE = "hirmos.online.connect"
         const val SELECT_ALBUM = "hirmos.online.album"
         const val SELECT_LIST = "hirmos.online.list"
+        const val SELECT_FAVORITES = "hirmos.online.favorites"
+        const val SELECT_PLAYLIST = "hirmos.online.playlist"
         const val KEEP_QUEUE = "hirmos.online.keep-queue"
+        const val EDIT_QUEUE = "hirmos.online.edit-queue"
+        const val APPEND_QUEUE = "hirmos.online.append-queue"
         const val SELECT_QUEUE_ITEM = "hirmos.online.queue-item"
         const val SELECT_TRACK = "hirmos.online.track"
         const val ONLINE_CONTROL = "hirmos.online.control"
         const val ONLINE_CLAIM = "hirmos.online.claim"
+        internal const val SET_VOLUME = "hirmos.renderer.volume"
         const val ONLINE_REPEAT = "hirmos.online.repeat"
         const val CONFIRM_REPLACE = "hirmos.online.replace"
         internal const val OPEN_DOWNLOADS = "hirmos.local.enter"
         internal const val PLAY_DOWNLOADS = "hirmos.local.play"
+        internal const val EDIT_DOWNLOADS_QUEUE = "hirmos.local.edit-queue"
         internal const val SHUFFLE_DOWNLOADS = "hirmos.local.shuffle"
         internal const val REQUEST_ONLINE = "hirmos.local.validate"
         internal const val CANCEL_RETURN = "hirmos.local.cancel-return"
         internal const val FINISH_RETURN = "hirmos.local.finish-return"
         internal const val CHANGE_PROFILE = "hirmos.local.change-profile"
         internal const val RESET_MODE = "hirmos.local.reset"
-        private val LOCAL_COMMANDS = listOf(OPEN_DOWNLOADS, PLAY_DOWNLOADS, SHUFFLE_DOWNLOADS, REQUEST_ONLINE, CANCEL_RETURN, FINISH_RETURN,
+        private val LOCAL_COMMANDS = listOf(OPEN_DOWNLOADS, PLAY_DOWNLOADS, EDIT_DOWNLOADS_QUEUE, SHUFFLE_DOWNLOADS, REQUEST_ONLINE, CANCEL_RETURN, FINISH_RETURN,
             CHANGE_PROFILE, RESET_MODE)
-        val ONLINE_COMMANDS = listOf(CONNECT_ONLINE, SELECT_ALBUM, SELECT_TRACK, SELECT_LIST,
-            SELECT_QUEUE_ITEM, ONLINE_CONTROL, ONLINE_CLAIM, ONLINE_REPEAT, CONFIRM_REPLACE, KEEP_QUEUE) + LOCAL_COMMANDS
+        val ONLINE_COMMANDS = listOf(CONNECT_ONLINE, SELECT_ALBUM, SELECT_TRACK, SELECT_LIST, SELECT_FAVORITES, SELECT_PLAYLIST,
+            SELECT_QUEUE_ITEM, EDIT_QUEUE, APPEND_QUEUE, ONLINE_CONTROL, ONLINE_CLAIM, ONLINE_REPEAT,
+            CONFIRM_REPLACE, KEEP_QUEUE, SET_VOLUME) + LOCAL_COMMANDS
     }
 }

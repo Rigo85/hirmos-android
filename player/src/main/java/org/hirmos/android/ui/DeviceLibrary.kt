@@ -6,7 +6,7 @@ import java.text.Normalizer
 import java.util.Locale
 
 internal enum class DownloadView(val label: String) {
-    SAVES("Transferencias"), ALBUMS("Álbumes"), ARTISTS("Artistas"), SONGS("Canciones")
+    SAVES("Transferencias"), ALBUMS("Álbumes"), ARTISTS("Artistas"), PLAYLISTS("Playlists"), SONGS("Canciones")
 }
 
 internal data class LocalRow(
@@ -24,17 +24,19 @@ internal data class LocalRow(
 }
 
 /** A filtered list and a shuffled queue need not have the same indices. */
-internal class LocalQueueIndex(queue: List<Original>) {
+internal class LocalQueueIndex(queue: List<Original>, private val base: List<String> = queue.map { it.ref },
+    private val allowSingleShortcut: Boolean = true) {
     private val owner = queue.firstOrNull()?.owner
     private val positions = queue.withIndex().associate { it.value.ref to it.index }
     fun position(song: Original) = positions[song.ref]?.takeIf { song.owner == owner }
 
-    // DeviceLibrary groups contain unique references. A single-item entry from "Last song"
-    // also controls the current item when the user opens a list containing it.
-    fun controls(tracks: List<Original>): Boolean = when (positions.size) {
-        0 -> false
-        1 -> tracks.any { position(it) != null }
-        else -> tracks.size == positions.size && tracks.all { position(it) != null }
+    // Compare the chosen order, even when shuffled. Two playlists can contain the same
+    // songs in different orders. Keep the "Last song" shortcut outside saved playlists.
+    fun controls(tracks: List<Original>, playlist: Boolean = false): Boolean = when {
+        positions.isEmpty() -> false
+        positions.size == 1 && !playlist && allowSingleShortcut -> tracks.any { position(it) != null }
+        else -> tracks.size == positions.size && tracks.size == base.size &&
+            tracks.indices.all { tracks[it].ref == base[it] && position(tracks[it]) != null }
     }
 }
 
@@ -46,7 +48,12 @@ internal data class SavedPlayback(val group: SavedGroup, val tracks: List<Origin
 internal fun LocalRow.playable(view: DownloadView, owner: String): SavedPlayback? {
     val ready = tracks.filter { it.ready && it.owner == owner }
     if (ready.isEmpty()) return null
-    val album = saved?.info?.takeIf { it.owner == owner }?.albumId
+    val info = saved?.info?.takeIf { it.owner == owner }
+    val album = info?.albumId
+    if ((view == DownloadView.SAVES || view == DownloadView.PLAYLISTS) && SavePlan.snapshot(id)) {
+        if (info == null || info.key != id || saved.songs.filter { it.ready } != ready) return null
+        return SavedPlayback(SavedGroup(id, false, selectionRequest = info.requestId), ready)
+    }
     val group = when {
         view == DownloadView.ALBUMS && reference != null -> SavedGroup(id, true)
         view == DownloadView.ARTISTS && reference != null -> SavedGroup(id, false)
@@ -59,7 +66,7 @@ internal fun LocalRow.playable(view: DownloadView, owner: String): SavedPlayback
 
 private const val UNKNOWN = "?"
 private val accents = Regex("[\\u0300-\\u036f]")
-private fun String.searchKey(): String =
+internal fun String.searchKey(): String =
     Normalizer.normalize(this, Normalizer.Form.NFD).replace(accents, "").lowercase(Locale.ROOT)
 
 /** Project only complete originals from this profile. The query selects groups, never their members. */
@@ -108,6 +115,14 @@ internal class DeviceLibrary(private val inventory: Inventory) {
             query.isEmpty() || plan.info.title.searchKey().contains(query) ||
                 plan.info.subtitle.searchKey().contains(query) || plan.songs.any { it.matches() }
         }.map { LocalRow(it.info.key, it.info.title, it.info.subtitle, it.songs, it) }
+        if (view == DownloadView.PLAYLISTS) return plans.filter { SavePlan.snapshot(it.info.key) }.mapNotNull { plan ->
+            val songs = plan.songs.filter { it.ready && it.owner == inventory.owner }
+            if (songs.isEmpty() || !plan.info.title.searchKey().contains(query) && songs.none { it.matches() })
+                return@mapNotNull null
+            val count = if (songs.size == plan.songs.size) songCount(songs.size)
+                else "${songs.size} de ${plan.songs.size} guardadas"
+            LocalRow(plan.info.key, plan.info.title, count, songs, saved = plan, total = plan.songs.size)
+        }
         if (view == DownloadView.SONGS) return ready.filter { it.matches() }
             .map { LocalRow(it.ref, it.title, it.artist, listOf(it)) }.sortedBy { it.title.lowercase() }
         val groups = if (view == DownloadView.ALBUMS) albums else artists

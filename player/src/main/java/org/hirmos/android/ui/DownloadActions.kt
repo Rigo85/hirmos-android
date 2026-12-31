@@ -15,7 +15,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -24,7 +23,6 @@ import org.hirmos.android.downloads.*
 import org.hirmos.android.network.Health
 import org.hirmos.android.network.ServerLink
 import org.hirmos.android.network.RemoteAlbum
-import org.hirmos.android.network.RemoteTrack
 import org.hirmos.android.offline.SavedGroup
 
 internal val DownloadIcon = outline("Download") {
@@ -69,43 +67,8 @@ internal fun AlbumDownload(album: RemoteAlbum) {
         complete -> "Álbum descargado"
         else -> "Ver descarga · " + previous.completed + "/" + previous.songs.size
     }
-    TextButton(onClick = { if (start) actions.save(plan) else actions.open() },
-        enabled = !start || (actions.state.enabled && actions.network), modifier = Modifier.heightIn(min = 48.dp)) {
-        Icon(if (complete) SavedIcon else DownloadIcon, null, Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
-@Composable
-internal fun TrackDownload(track: RemoteTrack) {
-    val actions = LocalDownloads.current ?: return
-    val inventory = actions.state.inventory
-    val original = inventory?.songs?.get(track.id)
-    val independent = inventory?.byKey?.containsKey("track:" + track.id) == true
-    val plan = remember(track) { runCatching { SavePlan.track(track) }.getOrNull() } ?: return
-    var menu by remember(track.id) { mutableStateOf(false) }
-    val label = when {
-        original?.ready == true -> "Descargada · "
-        original != null -> "Ver descarga de "
-        else -> "Descargar "
-    }
-    Box {
-        IconButton(enabled = (actions.state.enabled && actions.network) || original != null, onClick = {
-            when {
-                original == null -> actions.save(plan)
-                !independent && original.ready -> menu = true
-                else -> actions.open()
-            }
-        }) {
-            Icon(if (original?.ready == true) SavedIcon else DownloadIcon, label + track.title,
-                modifier = Modifier.size(19.dp), tint = if (original == null) Muted else Amber)
-        }
-        if (menu) DropdownMenu(expanded = true, onDismissRequest = { menu = false }, containerColor = SurfaceRaised) {
-            DropdownMenuItem(text = { Text("Ver descargas") }, onClick = { menu = false; actions.open() })
-            DropdownMenuItem(text = { Text("Guardar también por separado") }, enabled = actions.state.enabled && actions.network,
-                onClick = { menu = false; actions.save(plan) })
-        }
+    AlbumAction(label, if (complete) SavedIcon else DownloadIcon, !start || (actions.state.enabled && actions.network)) {
+        if (start) actions.save(plan) else actions.open()
     }
 }
 

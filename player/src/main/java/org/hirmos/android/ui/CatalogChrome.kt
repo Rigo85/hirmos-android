@@ -25,12 +25,17 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,12 +46,13 @@ import org.hirmos.android.downloads.*
 import org.hirmos.android.network.*
 import org.hirmos.android.online.OnlinePlaybackState
 import org.hirmos.android.online.lastSong
+import org.hirmos.android.online.queueBasis
 import org.hirmos.android.online.songKey
 
 private val Menu = outline("Menu") {
     for (y in listOf(6f, 12f, 18f)) { moveTo(4f, y); lineTo(20f, y) }
 }
-private val Back = outline("Back") {
+internal val Back = outline("Back") {
     moveTo(11f, 5f); lineTo(4f, 12f); lineTo(11f, 19f); moveTo(4f, 12f); lineTo(20f, 12f)
 }
 private val Home = outline("Home") {
@@ -95,8 +101,9 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     var saved by rememberSaveable(owner) { mutableStateOf(false) }
     var downloadsParent by rememberSaveable(owner) { mutableStateOf<Long?>(null) }
     var focusSearch by remember { mutableStateOf(false) }
-    LaunchedEffect(saved, focusSearch) {
-        if (!saved && focusSearch) {
+    val playlist = state.detail as? Detail.Playlist
+    LaunchedEffect(saved, focusSearch, playlist != null) {
+        if (!saved && playlist == null && focusSearch) {
             field.requestFocus()
             focusSearch = false
         }
@@ -134,8 +141,9 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     LaunchedEffect(network) {
         if (!network && app.reachability.state.value.route == null) repository.useDevice()
     }
-    LaunchedEffect(state.destination, state.section, state.loaded, state.detail, state.message, available, device, saved) {
-        if (!device && !saved && available && !state.loaded && state.detail == null && state.message == null)
+    LaunchedEffect(state.destination, state.section, state.loaded, state.detail, state.message, available, device, saved,
+        state.settings != null) {
+        if (state.settings == null && !device && !saved && available && !state.loaded && state.detail == null && state.message == null)
             repository.loadPage()
     }
     val stats by produceState<LibraryStats?>(null, state.catalogRevision, route, device) {
@@ -194,26 +202,64 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
     LaunchedEffect(showPlayer) { if (!showPlayer) panel = null }
     val downloadActions = DownloadActions(downloads, owner, local, showSaved, network,
         reference?.remote == true, readingDevice, model::playDownloaded, link, app.reachability::retry)
+    val short = compactHeight()
+    val combineBars = short && LocalWindowInfo.current.containerSize.width >= with(LocalDensity.current) { 640.dp.roundToPx() }
     val tap = playback.tap(owner)
     val controls = remember(model, tap) { CatalogControls(
         play = { track -> if (track.albumId == null) model.onlineSingle(track.id) else model.onlineAlbum(track.albumId, track.id) },
         album = { id, shuffle -> model.onlineAlbum(id, shuffle = shuffle) },
         list = model::onlineSongList,
+        favorites = model::onlineFavorites,
+        playlist = model::onlinePlaylist,
         single = model::onlineSingle,
         claim = { model.claimOnline(tap) },
+        openPlayer = { panel = ListeningPanel.PLAYER },
         toggle = { model.onlineControl(if (it) "pause" else "play", tap = tap) },
     ) }
     val playing = CatalogPlayback(now?.track, frozen == null && now?.status == "playing",
         network && playback.connected && !playback.controlsBusy && !readingDevice,
-        reference?.track, playback.transferLabel(), playback.showToggle, playback.canToggle, frozen)
+        reference?.track, playback.transferLabel(), playback.showToggle, playback.canToggle, frozen,
+        now?.queue?.firstOrNull { it.id == now.anchor.item }?.playlistItem,
+        now?.takeIf { network && playback.connected && it.queue.isNotEmpty() }?.let { QueueToSave(it.queueRevision, it.anchor.item) },
+        stopped = now?.status == "stopped")
+    val favoriteActions = remember(state, available, repository) { FavoriteActions(state, available, repository) }
+    val playlistTools = remember(repository, available, state.playlistNotice) {
+        PlaylistTools(repository.lists, available, state.playlistNotice)
+    }
+    val queueNotice by model.queueNotice.collectAsStateWithLifecycle()
+    val queueEnabled = network && playback.connected && !playback.controlsBusy
+    val queueTools = remember(model, owner, now?.queueBasis, queueEnabled) {
+        QueueTools(now?.queueBasis, queueEnabled, now?.track, { model.onlineQueueEdit(owner, it) }) {
+            focus.clearFocus()
+            keyboard?.hide()
+            panel = ListeningPanel.QUEUE
+        }
+    }
+    LaunchedEffect(queueNotice) {
+        queueNotice?.takeUnless { it.problem }?.let {
+            kotlinx.coroutines.delay(5_000)
+            model.dismissQueueNotice(it)
+        }
+    }
+    LaunchedEffect(state.playlistNotice) {
+        if (state.playlistNotice != null) {
+            kotlinx.coroutines.delay(5_000)
+            repository.lists.clearNotice()
+        }
+    }
     CompositionLocalProvider(LocalArtwork provides art, LocalCatalogRevision provides state.catalogRevision,
+        LocalQueue provides if ((readingDevice || saved) && panel == null) null else queueTools,
+        LocalFavorites provides if (readingDevice || saved) null else favoriteActions,
+        LocalPlaylists provides if (readingDevice || saved) null else playlistTools,
         LocalDownloads provides downloadActions, LocalMusicNavigation provides navigation) {
         Scaffold(containerColor = Background, topBar = {
             Column(Modifier.fillMaxWidth().statusBarsPadding().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
-                Row(Modifier.fillMaxWidth().padding(start = 2.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
+                val gutter = if (short) 0.dp else 6.dp
+                Row(Modifier.fillMaxWidth().padding(start = 2.dp, end = 14.dp, top = gutter, bottom = gutter),
                     verticalAlignment = Alignment.CenterVertically) {
                     Box {
                         val canReturn = saved || downloadsParent != null || state.detail != null ||
+                            state.destination == Destination.PLAYLISTS ||
                             state.destination == Destination.SEARCH && state.searchTerm.isNotBlank()
                         IconButton(modifier = Modifier.focusRequester(headerButton),
                             onClick = { if (canReturn) goBack() else menu = true }) {
@@ -221,12 +267,21 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                             else Icon(Menu, "Menú de Hirmos", tint = Muted)
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = SurfaceRaised) {
-                            Column(Modifier.widthIn(max = 264.dp).padding(horizontal = 16.dp, vertical = 10.dp)) {
-                                Eyebrow("MI CUENTA")
-                                Text(account.name, fontWeight = FontWeight.Bold)
-                                Text(state.server, color = Muted, fontSize = 12.sp)
+                            AccountMenuEntry(account.name, state.server, state.canNavigate) {
+                                menu = false
+                                focus.clearFocus()
+                                keyboard?.hide()
+                                repository.settings.open()
                             }
                             HorizontalDivider(color = Line)
+                            DropdownMenuItem(text = { Text("Playlists") }, enabled = state.canNavigate,
+                                leadingIcon = { Icon(PlaylistIcon, null) },
+                                onClick = {
+                                    menu = false
+                                    focus.clearFocus()
+                                    downloadsParent = null
+                                    repository.navigate(Destination.PLAYLISTS, device = device)
+                                })
                             DropdownMenuItem(text = { Text("Descargas") }, onClick = showSaved)
                             DropdownMenuItem(text = { Text("Escuchar sin conexión") },
                                 onClick = { menu = false; model.enterLocal(owner) })
@@ -237,8 +292,13 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
                     }
                     if (saved) {
                         Text("Descargas", fontSize = 21.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { model.enterLocal(owner) }) { Text("Sin conexión") }
-                        TextButton(enabled = !local.busy && !local.scheduled, onClick = downloads::verify) { Text("Verificar") }
+                    } else if (playlist != null) {
+                        key(playlist.key) {
+                            val filter = rememberSaveable(saver = TextFieldState.Saver) { TextFieldState(playlist.page.query) }
+                            LibrarySearch(filter, remember { FocusRequester() }, available, playlist.page.query) {
+                                repository.lists.refresh(it)
+                            }
+                        }
                     } else LibrarySearch(query, field, state.canNavigate) {
                         downloadsParent = null
                         if (query.text.toString() != it) query.setTextAndPlaceCursorAtEnd(it)
@@ -294,30 +354,77 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
         }, bottomBar = {
             Column(Modifier.background(SurfaceColor).navigationBarsPadding()
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
-                if (showPlayer)
+                val mini = @Composable {
                     OnlinePlayer(playback, model, repository, playing.current, frozen, panel) { panel = it }
-                HorizontalDivider(color = Line)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                }
+                val destinations = @Composable {
                     fun open(destination: Destination) {
                         focus.clearFocus()
                         saved = false
                         downloadsParent = null
                         repository.navigate(destination, device = device)
-                        focusSearch = destination == Destination.SEARCH
+                        focusSearch = destination == Destination.SEARCH && repository.state.value.detail == null
                     }
                     NavItem("Inicio", Home, !saved && state.destination == Destination.HOME) { open(Destination.HOME) }
                     NavItem("Buscar", Search, !saved && state.destination == Destination.SEARCH) { open(Destination.SEARCH) }
-                    NavItem("Biblioteca", Library, !saved && state.destination == Destination.LIBRARY, weight = 1.24f) { open(Destination.LIBRARY) }
+                    NavItem("Biblioteca", Library, !saved && (state.destination == Destination.LIBRARY ||
+                        state.destination == Destination.PLAYLISTS)) { open(Destination.LIBRARY) }
+                    NavItem("Favoritos", HeartIcon, !saved && state.destination == Destination.FAVORITES) { open(Destination.FAVORITES) }
                     if (showPlayer && playback.active) NavItem("Cola", QueueIcon, panel == ListeningPanel.QUEUE) {
                         focus.clearFocus()
                         keyboard?.hide()
                         panel = ListeningPanel.QUEUE
                     }
                 }
+                if (combineBars && showPlayer) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { mini() }
+                        VerticalDivider(Modifier.height(48.dp), color = Line)
+                        NavigationStrip(Modifier.weight(1f), destinations)
+                    }
+                } else {
+                    if (showPlayer) mini()
+                    HorizontalDivider(color = Line)
+                    NavigationStrip(Modifier.fillMaxWidth(), destinations)
+                }
+            }
+        }, snackbarHost = {
+            val feedback = queueNotice?.takeUnless { it.problem }
+            if (feedback != null && panel == null) {
+                Snackbar(modifier = Modifier.padding(12.dp), containerColor = SurfaceRaised, contentColor = TextColor,
+                    action = { TextButton(onClick = {
+                        model.dismissQueueNotice(feedback)
+                        queueTools.show()
+                    }) { Text("Ver cola") } },
+                    dismissAction = { IconButton(onClick = { model.dismissQueueNotice(feedback) }) { Icon(CloseIcon, "Cerrar aviso") } }) {
+                    Text(feedback.text)
+                }
+            } else state.playlistNotice?.takeIf { panel == null }?.let {
+                Snackbar(modifier = Modifier.padding(12.dp), containerColor = SurfaceRaised, contentColor = TextColor,
+                    dismissAction = { IconButton(onClick = repository.lists::clearNotice) { Icon(CloseIcon, "Cerrar aviso") } }) {
+                    Text(it)
+                }
             }
         }) { padding ->
             CatalogBody(state, repository, stats, playing, controls, available && !readingDevice, remaining,
-                Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(), saved)
+                Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(), saved) {
+                model.enterLocal(owner)
+            }
+        }
+        state.playlistDialog?.takeUnless { it.fromDrag && it.problem == null && state.busy }?.let {
+            PlaylistDialogContent(it, repository.lists, state, available, remaining)
+        }
+        state.settings?.let { settings ->
+            AccountScreen(settings, account, state.server, repository.settings, network, state.busy, state.reading, remaining)
+        }
+        queueNotice?.takeIf { it.problem }?.let {
+            QueueAlert("Revisa la cola", it.text, close = { model.dismissQueueNotice(it) })
+        }
+        state.favoriteError?.let { explanation ->
+            AlertDialog(onDismissRequest = repository::dismissFavoriteError, containerColor = SurfaceColor,
+                title = { Text("No se confirmó el cambio en Favoritos") },
+                text = { Text(explanation) },
+                confirmButton = { TextButton(onClick = repository::dismissFavoriteError) { Text("Entendido") } })
         }
         if (logout) AlertDialog(onDismissRequest = { logout = false }, containerColor = SurfaceColor,
             title = { Text("Cerrar acceso online") }, text = { Text("Se pausarán las descargas y se detendrá el audio online de este dispositivo. Los archivos guardados se conservan y tu cola permanece en el servidor.") },
@@ -327,21 +434,47 @@ internal fun CatalogScreen(state: OnlineState, remaining: Long, repository: Onli
 }
 
 @Composable
-private fun RowScope.NavItem(label: String, icon: ImageVector, active: Boolean, weight: Float = 1f, click: () -> Unit) {
-    val color = if (active) Amber else Muted
-    Column(Modifier.weight(weight).heightIn(min = 54.dp).selectable(active, role = Role.Tab, onClick = click)
-        .padding(vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-        Icon(icon, null, Modifier.size(20.dp), tint = color)
-        Text(label, color = color, fontSize = 11.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun NavigationStrip(modifier: Modifier, destinations: @Composable () -> Unit) {
+    Layout(content = destinations, modifier = modifier) { items, bounds ->
+        val desired = items.map { it.maxIntrinsicWidth(Constraints.Infinity) }
+        val widths = navigationRows(bounds.maxWidth, desired, 48.dp.roundToPx())
+        var index = 0
+        val rows = widths.map { row -> row.map { items[index++].measure(Constraints.fixedWidth(it)) } }
+        val heights = rows.map { row -> row.maxOfOrNull { it.height } ?: 0 }
+        layout(bounds.maxWidth, heights.sum()) {
+            var top = 0
+            rows.forEachIndexed { i, row ->
+                var left = 0
+                row.forEach {
+                    it.placeRelative(left, top + (heights[i] - it.height) / 2)
+                    left += it.width
+                }
+                top += heights[i]
+            }
+        }
     }
 }
 
 @Composable
-private fun LibrarySearch(input: TextFieldState, field: FocusRequester, enabled: Boolean, submit: (String) -> Unit) {
+private fun NavItem(label: String, icon: ImageVector, active: Boolean, click: () -> Unit) {
+    val color = if (active) Amber else Muted
+    Column(Modifier.heightIn(min = 54.dp).selectable(active, role = Role.Tab, onClick = click)
+        .padding(horizontal = 3.dp, vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Icon(icon, null, Modifier.size(20.dp), tint = color)
+        Text(label, color = color, fontSize = 11.sp, letterSpacing = 0.sp, lineHeight = 16.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun LibrarySearch(input: TextFieldState, field: FocusRequester, enabled: Boolean,
+    playlistQuery: String? = null, submit: (String) -> Unit) {
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val query = input.text.toString()
-    val allowed = enabled && query.isNotBlank()
+    val filtered = !playlistQuery.isNullOrBlank()
+    val hint = if (playlistQuery == null) "Artistas, álbumes o canciones" else "Buscar en esta playlist"
+    val allowed = enabled && (query.isNotBlank() || filtered)
     val search = {
         if (allowed) {
             focus.clearFocus(force = true)
@@ -353,23 +486,40 @@ private fun LibrarySearch(input: TextFieldState, field: FocusRequester, enabled:
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).background(SurfaceColor, shape).border(1.dp, Line, shape)
         .padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(Search, null, Modifier.size(17.dp), tint = Muted)
-        val hint = "Artistas, álbumes o canciones"
-        BasicTextField(state = input, inputTransformation = InputTransformation.maxLengthReject(200),
+        BasicTextField(state = input, enabled = playlistQuery == null || enabled,
+            inputTransformation = InputTransformation.maxLengthReject(200),
             modifier = Modifier.weight(1f).focusRequester(field).semantics { contentDescription = hint },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             onKeyboardAction = { search() }, lineLimits = TextFieldLineLimits.SingleLine,
             textStyle = LocalTextStyle.current.copy(color = TextColor, fontSize = 14.sp),
             cursorBrush = SolidColor(Amber), decorator = { inner ->
                 Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) Text(hint, color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (query.isEmpty()) BoxWithConstraints {
+                        val style = LocalTextStyle.current.copy(fontSize = 13.sp)
+                        val placeholder = if (playlistQuery == null) hint else "En esta playlist"
+                        val compact = if (playlistQuery == null) "Música" else "Playlist"
+                        val fullWidth = rememberTextMeasurer().measure(placeholder, style, softWrap = false).size.width
+                        Text(if (fullWidth <= constraints.maxWidth) placeholder else compact,
+                            color = Muted, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                     inner()
                 }
             })
-        if (query.isNotEmpty()) IconButton(onClick = { input.setTextAndPlaceCursorAtEnd(""); field.requestFocus() }) {
-            Icon(CloseIcon, "Borrar búsqueda", Modifier.size(18.dp), tint = Muted)
+        if (query.isNotEmpty() || filtered) IconButton(enabled = !filtered || enabled, onClick = {
+            if (filtered) {
+                focus.clearFocus(force = true)
+                keyboard?.hide()
+                submit("")
+            } else {
+                input.setTextAndPlaceCursorAtEnd("")
+                field.requestFocus()
+            }
+        }) {
+            Icon(CloseIcon, if (filtered) "Ver toda la playlist" else "Borrar búsqueda", Modifier.size(18.dp), tint = Muted)
         }
         Text("Buscar", color = if (enabled) Amber else Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.clickable(enabled = enabled, role = Role.Button, onClickLabel = "Buscar en Hirmos") {
+            modifier = Modifier.clickable(enabled = enabled, role = Role.Button,
+                onClickLabel = if (playlistQuery == null) "Buscar en Hirmos" else hint) {
                 if (allowed) search() else field.requestFocus()
             }.heightIn(min = 48.dp).wrapContentHeight().padding(horizontal = 12.dp))
     }

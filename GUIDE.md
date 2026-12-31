@@ -1,6 +1,6 @@
 # Guía de Hirmos para Android
 
-[Inicio](README.md) · [Descargas](#descargas-en-el-teléfono) ·
+[Inicio](README.md) · [Mi cuenta](#mi-cuenta) · [Descargas](#descargas-en-el-teléfono) ·
 [Compilar](#compilar) · [Pruebas](#probar) · [Distribución](RELEASING.md)
 
 Cliente **nativo Android** de Hirmos en desarrollo, con Kotlin, Jetpack
@@ -19,9 +19,16 @@ por artista, álbum o canción. **Biblioteca** permite recorrer
 Las fichas de artista incluyen Populares, biografía, canciones acreditadas,
 discografía y artistas relacionados cuando el servidor los proporciona.
 
-- **Buscar** consulta el catálogo del servidor. Toca un título para abrir su
-  álbum o pulsa ▶ en el resultado para seguir desde esa pista. Las canciones
-  sin álbum se seleccionan individualmente.
+- En la tarjeta de la canción actual de **Inicio**, toca la portada para
+  abrir su álbum. A la derecha, **⋮** abre las opciones de esa canción.
+  El botón de debajo pausa o reanuda la reproducción en el equipo donde suena.
+- En el catálogo, la portada y el título de una canción hacen lo mismo.
+  Si ese archivo ya está sonando, ⏸ lo pausa y ▶ lo reanuda donde quedó,
+  incluso cuando suena en otro equipo. Para abrir su ficha, toca el nombre
+  del álbum. Si falta ese crédito y se conoce el disco, busca **Ir al álbum** en **⋮**.
+- **Buscar** consulta el catálogo del servidor. Al elegir otra pista con
+  álbum, la reproducción continúa desde ella en el orden de ese disco.
+  Las canciones sin álbum se seleccionan individualmente.
 - Con red, pulsa ▶ en **Populares**, en las canciones de un artista o en un género
   para reproducir las pistas cargadas en el orden de esa lista. En un
   álbum puedes reproducir en orden o elegir **Aleatorio**.
@@ -32,6 +39,19 @@ discografía y artistas relacionados cuando el servidor los proporciona.
 - **Cola** distingue las apariciones de una canción repetida. Toca un título
   para escucharlo o un crédito para consultar su ficha sin cambiar de pista.
   **Letras** sigue la pista actual y permite saltar a las líneas sincronizadas.
+  En **Ajustar sincronía** puedes adelantar o retrasar el texto en pasos
+  de 0,1 s, hasta 30 s en cada sentido. Toca el valor para volver a cero.
+  El ajuste en línea se comparte con la web. Si aparece un aviso de error,
+  pulsa **Comprobar y reintentar** para consultar qué valor quedó guardado.
+- El menú del reproductor ampliado incluye **Volumen de Hirmos**. Ajusta o
+  silencia el audio de la app en este teléfono. El volumen del sistema
+  se controla con las teclas físicas. Si la música suena en otro equipo,
+  ajusta el volumen allí.
+- **Incidencias recientes** muestra hasta diez problemas de la sesión
+  cuando los hay. Si fallan el audio y la conexión, el teléfono intenta
+  confirmar la incidencia al reconectar mientras conserva el control.
+  **Volver a confirmar** comprueba la entrega del aviso al servidor.
+  **Reintentar pista** inicia otro intento de reproducción.
 - En **Descargas**, toca la flecha para ver las pistas de una transferencia.
   El título del álbum y el nombre del artista abren sus fichas. Con ▶
   puedes escuchar las pistas disponibles, incluidas las de una descarga
@@ -162,13 +182,138 @@ Las órdenes ya enviadas conservan su identificador ante un reintento por falta
 de confirmación. Solo una acción explícita del usuario reclama el audio.
 La aplicación pide confirmación para reemplazar una cola editada a mano.
 Si la selección queda obsoleta por un cambio en otro equipo, pide elegir
-nuevamente. Quedan pendientes la edición completa de la cola, los favoritos
-y las playlists.
+nuevamente.
+
+## Cola online
+
+Abre **⋮** junto a una canción, **Añadir a…** en un álbum u **Opciones de
+playlist** en una lista. La playlist se añade completa, aunque estés
+viendo los resultados de un filtro.
+
+| Opción | Dónde queda la selección |
+| --- | --- |
+| Añadir a la cola | Después de las peticiones que ya hiciste y antes de la continuación del disco o lista. |
+| Reproducir a continuación | Justo después de la canción actual. |
+| Añadir al final | Después de todo lo pendiente. |
+
+La canción en curso sigue en el mismo equipo. Cada pista que ya está
+en la cola conserva su sitio. Si quieres cambiarlo, abre **Cola** y usa
+el menú de esa fila. Con la cola vacía, puedes prepararla y pulsar
+**Reproducir** cuando quieras empezar.
+
+- En **Cola → ⋮ → Seleccionar siguientes**, marca una o varias canciones.
+  Abre **Acciones** para moverlas o quitarlas. Si hay poco espacio, el
+  botón muestra **⋮**. Con **Mover antes de…**, toca la fila que debe
+  quedar después del bloque. Las canciones conservan su orden relativo
+  aunque las marques en otro orden.
+- **Vaciar siguientes** pide confirmación y conserva lo que suena y lo
+  anterior. **Deshacer** recupera la última eliminación durante un máximo
+  de 30 segundos si siguen vigentes la cola y la reproducción.
+- **Quitar de la cola** en la pista actual pide confirmación y carece de
+  deshacer. Se pasa a la siguiente disponible o se detiene el reproductor.
+- **Guardar como playlist** crea una copia independiente. Quitar canciones
+  de la cola conserva los archivos, favoritos y listas de origen.
+
+Cuando la cola tiene cambios manuales, puedes conservarla o reemplazarla
+al reproducir otra colección. Si aparece **Añadir a la cola actual**, esa
+opción incorpora la selección sin interrumpir el tema actual.
+Si se corta la conexión antes de confirmar una edición, comprueba la
+cola al reconectar antes de repetirla.
+
+## Favoritos
+
+Con conexión, abre **⋮** junto a una canción y pulsa **Añadir a Favoritos**
+o **Quitar de Favoritos**. En el reproductor ampliado puedes tocar el
+corazón directamente. Si pierdes la conexión durante la operación, vuelve
+a abrir **Favoritos** para comprobar qué recibió el servidor.
+
+En **Favoritos** se muestran primero las últimas canciones que marcaste.
+Pulsa **Reproducir** para empezar por la primera o el botón de reproducción
+de una fila para empezar por esa canción. **Aleatorio** inicia una cola
+mezclada. Se incluye la colección disponible completa, incluso si todavía
+no has pulsado **Cargar más favoritos**. Cambiar tus favoritos deja intacta
+la cola en curso.
+
+Para llevarte la colección, pulsa **Descargar Favoritos**. Puedes abrirla
+en **Descargas → Playlists → Favoritos**. La copia mantiene el orden que
+tenía al descargarla. **Actualizar descarga** incorpora los cambios y
+conserva por separado las pistas que desmarcaste. Si la lista está vacía
+o falla la preparación, se conserva la copia anterior. Puedes descargar
+hasta 5.000 favoritos juntos. Si se interrumpe la transferencia de los
+archivos, usa **Continuar** en **Descargas → Transferencias**.
+
+## Playlists
+
+Con conexión, abre **Biblioteca → Playlists** o elige **Playlists** en
+el menú de Hirmos. Son las mismas listas privadas de tu cuenta en la
+web. Vuelve a abrir Playlists o pulsa **Actualizar** para consultar
+los cambios de otro equipo.
+
+- **Nueva playlist** crea una lista vacía. Con **Añadir canciones** puedes
+  buscar en la biblioteca y seleccionar varias pistas.
+- Pulsa **⋮ → Añadir a playlist** junto a una canción o **Añadir a… → Añadir álbum a
+  playlist** en la ficha del disco. El selector muestra qué vas a añadir.
+  Si la pista ya está en la lista, se omite. Dos archivos distintos pueden
+  compartir título.
+- **Guardar cola** crea una playlist a partir de la cola online completa
+  o desde la canción actual. El orden de reproducción en curso se conserva.
+- Abre **Opciones de playlist → Seleccionar canciones** para mostrar las
+  casillas. Marca las filas que quieras **Mover** o **Quitar**. Puedes
+  moverlas a otra posición o al final de la lista. Se conserva su orden
+  relativo. Sin filtro también puedes arrastrar desde el asa de una fila
+  para moverla o desplazar el bloque marcado. La línea indica el destino.
+  Para ir a otra página, usa **Mover**. Si arrastras y la lista cambia en
+  otro equipo, revisa el orden actualizado antes de repetir el movimiento.
+- En **Opciones de playlist** puedes editar el nombre y la descripción,
+  duplicar, actualizar o eliminar la lista. Si la lista cambió en otro
+  dispositivo mientras editabas, pulsa **Actualizar** y revisa el
+  cambio antes de intentarlo otra vez.
+
+**Buscar en esta playlist** filtra la lista completa. Usa **Ver toda la
+playlist** para quitar el filtro. Al reproducir desde un resultado,
+la cola sigue el orden de la lista completa. **Aleatorio** inicia una
+cola mezclada. Los cambios posteriores de la lista dejan la cola intacta.
+
+Para escucharla sin conexión, pulsa la flecha de descarga dentro de la
+playlist. Se guardan hasta 5.000 canciones en **Descargas → Playlists**.
+La copia conserva la selección y el orden hasta que decidas actualizarla.
+Si pierdes la red con la playlist abierta, pulsa **Reproducir sin conexión**
+para escuchar esa copia. Al cambiar de red, tú decides si quieres usarla.
+Editar o eliminar una playlist online conserva los archivos del dispositivo.
+
+## Mi cuenta
+
+En el acceso, **Olvidé mi contraseña** abre la recuperación en el navegador
+del dispositivo con el servidor que hayas elegido. Las invitaciones y la
+administración de Hirmos se gestionan desde la web.
+
+Desde Inicio o Biblioteca, pulsa **☰** y toca **Mi cuenta**. Al volver
+seguirás donde estabas. Para consultar o cambiar estos ajustes necesitas
+conexión a tu servidor de Hirmos.
+
+- **Sesiones abiertas** muestra esta sesión, la actividad aproximada y
+  cuándo caduca cada acceso. El nombre del navegador es orientativo.
+  Puedes cerrar una sesión, todas las demás o todas, incluida la actual.
+  Revisa el aviso antes de confirmar. Las descargas se conservan.
+- **Contraseña** pide la actual y dos veces la nueva, de 12 a 1024 caracteres.
+  Hirmos renueva tu acceso en el teléfono y cierra el resto de las sesiones.
+  Si la reproducción se pausa, pulsa **Reproducir**.
+- **ListenBrainz** muestra el estado y los envíos de tu cuenta. Para activarlo,
+  pega el *User Token* de tus ajustes de ListenBrainz, revisa qué información
+  compartirás y marca la casilla. La vinculación incluye las escuchas nuevas
+  desde la activación en tus dispositivos, también las que hagas sin conexión
+  cuando vuelvas a sincronizar.
+
+Usa **Renovar token** para mantener los envíos pendientes de la misma cuenta
+de ListenBrainz. **Reintentar escuchas retenidas** permite volver a preparar
+hasta 500 envíos por petición. Si faltó la confirmación de una entrega, esa
+escucha podría estar ya publicada. **Desvincular ListenBrainz** detiene los
+envíos nuevos y cancela los pendientes. Un envío en curso podría completarse.
 
 ## Descargas en el teléfono
 
-Pulsa **Descargar álbum** o la flecha junto a una canción. El menú de
-Hirmos abre **Descargas**, donde puedes buscar lo guardado, comprobar
+Pulsa **Descargar álbum** en un disco o **⋮ → Descargar canción** en una
+pista. El menú de Hirmos abre **Descargas**, donde puedes buscar lo guardado, comprobar
 los archivos y consultar las transferencias. Los originales se guardan
 en el almacenamiento privado de la aplicación, separados por servidor y
 cuenta. Las descargas del navegador se mantienen aparte.
@@ -176,9 +321,16 @@ cuenta. Las descargas del navegador se mantienen aparte.
 - **Pausar** conserva las canciones completas. **Continuar** vuelve a
   pedir desde el principio solo los archivos pendientes. La ruta de
   originales de Hirmos exige una transferencia completa de cada archivo.
+- Usa el menú **⋮** de Descargas para ordenar la vista y, en Transferencias
+  o Playlists, filtrar por estado. Cambiar la vista respeta el orden
+  de los álbumes, las listas y la cola que está sonando.
+- **⋮ → Quitar varias descargas** permite marcar canciones sueltas, álbumes
+  o listas enteras. Revisa el espacio estimado y qué canciones conservarán
+  otras descargas antes de confirmar. Si hay una transferencia activa,
+  espera a que termine o ponla en pausa.
 - Una canción puede estar en varias selecciones con una sola copia.
-  Pulsa la marca junto a una pista de un álbum descargado y elige
-  **Guardar también por separado** para conservarla al quitar el álbum.
+  Abre **⋮** junto a una pista de un álbum descargado y elige **Guardar
+  también por separado** para conservarla al quitar el álbum.
 - **Verificar** comprueba la longitud y la huella de los archivos locales.
   Si falta una pista o se ha dañado, puedes volver a descargarla.
   **Quitar** solo afecta al dispositivo y pide confirmación.
@@ -227,6 +379,10 @@ siguen siendo independientes de esa respuesta.
    una lista que la contenga para añadir el resto sin interrumpirla.
 3. Puedes cambiar de canción, repetir, consultar la cola y ajustar las
    letras sincronizadas guardadas. El ajuste se conserva en el teléfono.
+   En **Cola → Editar** puedes mover o quitar las próximas pistas,
+   vaciar solo las siguientes o añadir canciones guardadas. La pista
+   actual y las anteriores se conservan. Estos cambios afectan únicamente
+   a la cola local. Las descargas y la cola compartida siguen intactas.
    Los enlaces de artista y álbum muestran las canciones que tienes
    descargadas. **Volver** recupera la vista y el filtro anteriores.
    Si cierras la aplicación, al abrirla de nuevo podrás reanudar desde
