@@ -58,11 +58,11 @@ class PlayerSurfaceTest {
     private val toggle = AtomicReference<Boolean?>(null)
     private val navigation = MusicNavigation(true) { _, _ -> }
     private val app get() = DeviceTest.context.applicationContext as HirmosApplication
-    private fun actions(current: Boolean = true) = CatalogActions(app.online, true,
+    private fun actions(current: Boolean = true, links: MusicNavigation = navigation) = CatalogActions(app.online, true,
         CatalogPlayback(song.id, current, true, song, null, true, true),
         CatalogControls({ fail("changed context") }, { _, _ -> fail("changed context") },
             { _, _ -> fail("changed context") }, { fail("changed context") },
-            { fail("changed context") }, { fail("changed context") }, { toggle.set(it) }, {}, {}, { fail("changed context") }), navigation)
+            { fail("changed context") }, { fail("changed context") }, { toggle.set(it) }, {}, {}, { fail("changed context") }), links)
 
     private fun render(block: @Composable () -> Unit, check: () -> Unit) {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -158,6 +158,95 @@ class PlayerSurfaceTest {
         val down = SystemClock.uptimeMillis()
         touch(down, MotionEvent.ACTION_DOWN, rect.centerX(), rect.centerY())
         touch(down, MotionEvent.ACTION_UP, rect.centerX(), rect.centerY())
+    }
+
+    @Test fun albumHabitsHaveTwoSeparateTargetsEvenWhenTheListeningCountChanges() {
+        val visits = java.util.concurrent.ConcurrentLinkedQueue<Pair<MusicEntity, String>>()
+        val links = MusicNavigation(true) { type, id -> visits.add(type to id) }
+        val album = RemoteAlbum("record", "Una colección", "Músicos", 5, null, artistId = "band")
+        val totals = mutableStateOf(ListeningTotals(0, 1, 60_000, 1, false, 0))
+        val artistId = mutableStateOf(album.artistId)
+        val minimum = (48 * DeviceTest.context.resources.displayMetrics.density).roundToInt()
+        render({
+            val row = Habit(album.copy(artistId = artistId.value), totals.value)
+            val page = Habits(HabitQuery(HabitKind.ALBUMS), null, emptyList(), listOf(row), emptyList(), null)
+            val controls = actions(links = links)
+            CompositionLocalProvider(LocalMusicNavigation provides links) {
+                LazyColumn(Modifier.fillMaxSize()) { habitsPage(Detail.Listening(1, page), controls, 1) }
+            }
+        }) {
+            for (plays in listOf(0, 2)) {
+                DeviceTest.main { totals.value = totals.value.copy(plays = plays) }
+                val count = if (plays == 0) "1 min" else "1 min · 2 escuchas"
+                val parent = rect(count, requireAction = true)
+                val artist = rect(album.artist, requireAction = true)
+                assertEquals(parent, rect(album.name, requireAction = true))
+                assertFalse(Rect.intersects(parent, artist))
+                assertTrue(listOf(parent, artist).all { it.width() >= minimum && it.height() >= minimum })
+                tap(album.artist)
+                tap(album.name)
+                DeviceTest.await("Missing navigation") { visits.size >= 2 }
+                assertEquals(listOf(MusicEntity.ARTIST to "band", MusicEntity.ALBUM to "record"), visits.toList())
+                visits.clear()
+            }
+            DeviceTest.main { artistId.value = null }
+            DeviceTest.await("Unknown artist must not have its own link") {
+                rect(album.artist) == rect(album.name, requireAction = true)
+            }
+        }
+    }
+
+    @Test fun savedAlbumCreditHasRoomForSmallNamesAndOpensTheLocalArtist() {
+        val opened = AtomicReference<Pair<MusicEntity, String>>()
+        val credit = Selection("demo", "album:album", "Colección", "X", albumArtistId = "artist")
+        val row = LocalRow("album", credit.title, "", emptyList(), albumCredit = credit)
+        val links = MusicNavigation(true) { type, id -> opened.set(type to id) }
+        render({
+            CompositionLocalProvider(LocalMusicNavigation provides links) {
+                Column { SavedCredit(row) }
+            }
+        }) {
+            val box = rect(credit.subtitle, requireAction = true)
+            val minimum = (48 * DeviceTest.context.resources.displayMetrics.density).roundToInt()
+            assertTrue(box.height() >= minimum && box.width() >= minimum)
+            tap(credit.subtitle)
+            DeviceTest.await("Expected the saved artist") { opened.get() != null }
+            assertEquals(MusicEntity.ARTIST to "artist", opened.get())
+        }
+    }
+
+    @Test fun largeMatchingNamesExposeDistinctAlbumAndArtistActions() {
+        val visits = java.util.concurrent.ConcurrentLinkedQueue<Pair<MusicEntity, String>>()
+        val links = MusicNavigation(true) { type, id -> visits.add(type to id) }
+        val name = "Un nombre largo en dos líneas"
+        val album = RemoteAlbum("record", name, name, 5, null, artistId = "band")
+        val row = Habit(album, ListeningTotals(24, 30, 604_000, 5, false, 0))
+        val page = Habits(HabitQuery(HabitKind.ALBUMS), null, emptyList(), listOf(row), emptyList(), null)
+        render({
+            val controls = actions(links = links)
+            val large = Density(LocalDensity.current.density, 2f)
+            CompositionLocalProvider(LocalMusicNavigation provides links, LocalDensity provides large) {
+                LazyColumn(Modifier.widthIn(max = 320.dp), state = rememberLazyListState(initialFirstVisibleItemIndex = 1)) {
+                    habitsPage(Detail.Listening(1, page), controls, 1)
+                }
+            }
+        }) {
+            fun action(type: MusicEntity): AccessibilityNodeInfo? = nodes().singleOrNull { node ->
+                node.isVisibleToUser && node.isClickable && node.actionList.any {
+                    it.id == AccessibilityNodeInfo.ACTION_CLICK && it.label?.toString() == type.action
+                }
+            }
+            DeviceTest.await("Album and artist must be distinguishable by action") {
+                action(MusicEntity.ALBUM) != null && action(MusicEntity.ARTIST) != null
+            }
+            val record = requireNotNull(action(MusicEntity.ALBUM))
+            val artist = requireNotNull(action(MusicEntity.ARTIST))
+            assertFalse(Rect.intersects(Rect().also(record::getBoundsInScreen), Rect().also(artist::getBoundsInScreen)))
+            assertTrue(record.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            assertTrue(artist.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            DeviceTest.await("Missing accessibility action") { visits.size >= 2 }
+            assertEquals(listOf(MusicEntity.ALBUM to "record", MusicEntity.ARTIST to "band"), visits.toList())
+        }
     }
 
     @Test fun sameTitleAndCoverToggleOnceWithoutSelectingAContext() {

@@ -40,7 +40,7 @@ internal fun StoredRow(row: LocalRow, open: () -> Unit, play: (() -> Unit)? = nu
 internal fun SavedCredit(row: LocalRow) {
     val credit = row.albumCredit ?: return
     if (credit.subtitle.isNotBlank()) Text(credit.subtitle, color = Muted, modifier = Modifier
-        .musicLink(MusicEntity.ARTIST, credit.albumArtistId).heightIn(min = 32.dp).wrapContentHeight())
+        .musicLink(MusicEntity.ARTIST, credit.albumArtistId).sizeIn(minWidth = 48.dp, minHeight = 48.dp).wrapContentHeight())
 }
 
 internal fun LazyListScope.creditedAlbums(group: LocalRow) {

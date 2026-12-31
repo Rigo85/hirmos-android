@@ -1,6 +1,7 @@
 package org.hirmos.android.playback
 
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Intent
 import android.net.TrafficStats
 import android.os.BatteryManager
@@ -130,7 +131,10 @@ class PlaybackService : MediaSessionService() {
             { app.online.artworkPool.takeIf { installedAccess != null && installedAccess === app.online.authenticatedAccess.value } },
             artwork)
         setMediaNotificationProvider(DefaultMediaNotificationProvider(this).apply { setSmallIcon(R.drawable.hirmos_mark) })
-        val activity = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+        // Match the launcher's task even when the service outlives the UI.
+        val open = Intent.makeMainActivity(ComponentName(this, MainActivity::class.java))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val activity = PendingIntent.getActivity(this, 0, open,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         session = MediaSession.Builder(this, facade).setSessionActivity(activity)
             .setCallback(SessionCallback()).build()

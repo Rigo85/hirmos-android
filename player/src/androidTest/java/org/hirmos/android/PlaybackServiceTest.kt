@@ -2,6 +2,7 @@ package org.hirmos.android
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -104,6 +105,45 @@ class PlaybackServiceTest {
         val before = DeviceTest.main { player.currentPosition }
         screen!!.recreate()
         assertTrue(DeviceTest.main { player.isPlaying && player.currentPosition >= before })
+        assertEquals(2, DeviceTest.main { player.mediaItemCount })
+    }
+
+    private fun notificationOpener(player: MediaController): () -> Unit {
+        val open = DeviceTest.main { requireNotNull(player.sessionActivity) }
+        val received = AtomicReference<Intent>()
+        screen!!.onActivity { current ->
+            current.addOnNewIntentListener { received.set(it) }
+        }
+        return {
+            received.set(null)
+            open.send()
+            DeviceTest.await("The original activity did not receive the session intent") { received.get() != null }
+            val intent = requireNotNull(received.get())
+            assertEquals(Intent.ACTION_MAIN, intent.action)
+            assertTrue(intent.hasCategory(Intent.CATEGORY_LAUNCHER))
+            assertEquals(MainActivity::class.java.name, intent.component?.className)
+        }
+    }
+
+    @Test fun sessionNotificationReturnsToTheExistingLauncherWithoutStartingPlayback() {
+        val player = controller!!
+        val open = notificationOpener(player)
+        val before = DeviceTest.main { player.currentMediaItem?.mediaId to player.currentPosition }
+        repeat(2) {
+            open()
+            assertEquals(before, DeviceTest.main { player.currentMediaItem?.mediaId to player.currentPosition })
+            assertFalse(DeviceTest.main { player.playWhenReady })
+        }
+    }
+
+    @Test fun sessionNotificationKeepsThePlayingDownloadAndItsPosition() {
+        val player = controller!!
+        val open = notificationOpener(player)
+        DeviceTest.start(player, index = 1, position = 4000)
+        val before = DeviceTest.main { player.currentPosition }
+        open()
+        assertTrue(DeviceTest.main { player.isPlaying && player.currentPosition >= before })
+        assertEquals("signal-b", DeviceTest.main { player.currentMediaItem?.mediaId })
         assertEquals(2, DeviceTest.main { player.mediaItemCount })
     }
 

@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -113,18 +114,31 @@ internal fun ArtistHabit(habit: Habit<ArtistCard>, actions: CatalogActions, deta
 @Composable
 private fun HabitCard(name: String, cover: ArtworkRef?, subtitle: String, note: String, artist: Boolean,
     enabled: Boolean, artistId: String? = null, onClick: () -> Unit) {
+    val linkedArtist = !artistId.isNullOrBlank() && subtitle.isNotBlank() &&
+        LocalMusicNavigation.current.canResolve(MusicEntity.ARTIST, artistId)
     Surface(shape = RoundedCornerShape(13.dp), border = BorderStroke(1.dp, Line), color = Color.White.copy(alpha = .018f)) {
-        val open = Modifier.clickable(enabled = enabled, onClick = onClick)
-        Row(Modifier.fillMaxWidth().heightIn(min = 88.dp).then(if (artist) open else Modifier).padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-            val albumLink = if (artist) Modifier else open
-            CatalogArtwork(cover, name, Modifier.size(68.dp).then(albumLink), artist = artist)
-            Column(Modifier.weight(1f)) {
-                Text(name, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    fontSize = 14.sp, lineHeight = 18.sp, modifier = Modifier.fillMaxWidth().then(albumLink))
-                Text(subtitle, color = Muted, fontSize = 12.sp, lineHeight = 16.sp,
-                    modifier = Modifier.musicLink(MusicEntity.ARTIST, artistId).heightIn(min = 24.dp).wrapContentHeight())
-                Text(note, color = Muted, fontSize = 11.sp, lineHeight = 15.sp, modifier = albumLink.padding(top = 3.dp))
+        Column {
+            // Keep the cover, title and totals in one target, separate from the artist.
+            val entity = if (artist) MusicEntity.ARTIST else MusicEntity.ALBUM
+            Row(Modifier.fillMaxWidth().heightIn(min = 88.dp)
+                .clickable(enabled = enabled, onClickLabel = entity.action, onClick = onClick).padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+                CatalogArtwork(cover, name, Modifier.size(68.dp).clearAndSetSemantics {}, artist = artist)
+                Column(Modifier.weight(1f)) {
+                    Text(name, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        fontSize = 14.sp, lineHeight = 18.sp, modifier = Modifier.fillMaxWidth())
+                    if (!linkedArtist && subtitle.isNotBlank()) {
+                        Text(subtitle, color = Muted, fontSize = 12.sp, lineHeight = 16.sp,
+                            modifier = Modifier.heightIn(min = 24.dp).wrapContentHeight())
+                    }
+                    Text(note, color = Muted, fontSize = 11.sp, lineHeight = 15.sp, modifier = Modifier.padding(top = 3.dp))
+                }
+            }
+            if (linkedArtist) {
+                HorizontalDivider(color = Line)
+                Text(subtitle, color = Amber, fontSize = 13.sp, lineHeight = 18.sp,
+                    modifier = Modifier.fillMaxWidth().musicLink(MusicEntity.ARTIST, artistId)
+                        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 6.dp).wrapContentHeight())
             }
         }
     }
